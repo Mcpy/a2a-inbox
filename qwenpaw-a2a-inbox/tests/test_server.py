@@ -15,7 +15,13 @@ from pathlib import Path
 
 from qwenpaw_a2a_inbox.config import PeerConfig, ServerConfig
 from qwenpaw_a2a_inbox.inbox import Inbox, InboxOptions
-from qwenpaw_a2a_inbox.protocol import EXT_URI
+from qwenpaw_a2a_inbox.protocol import (
+    EXT_URI,
+    ERR_SESSION_ARCHIVED,
+    ERR_SESSION_NOT_FOUND,
+    ERR_PEER_UNREACHABLE,
+    INBOX_ERROR_CODES,
+)
 from qwenpaw_a2a_inbox.server import (
     AgentService,
     SidecarRegistry,
@@ -808,6 +814,54 @@ class TestAmbiguousCredentialAtTheDoor(SidecarTestBase):
         detail = response.json()["error"]["message"]
         self.assertIn("peer-b", detail)
         self.assertIn("peer-a", detail)
+
+
+class TestErrorCodeUniqueness(unittest.TestCase):
+    """错误码唯一性 + 关键码锁死（DSH 2026-12-03 护栏，采纳）。
+
+    起因：DSH 最初凭印象把归档定成 -32042（= 对端不可达）。码冲突没有
+    类型系统保护——不报错、不警告，只在生产里以"客户端做错动作"暴露
+    （-32040/-32048 混用会让调用方重试 vs 不重试走反）。所以用测试钉住，
+    比记纪律可靠。
+    """
+
+    def test_all_error_codes_are_unique(self) -> None:
+        """INBOX_ERROR_CODES 的值两两不同。"""
+        codes = list(INBOX_ERROR_CODES.values())
+        self.assertEqual(
+            len(codes), len(set(codes)),
+            f"错误码重复：{sorted(c for c in codes if codes.count(c) > 1)}",
+        )
+
+    def test_session_archived_and_peer_unreachable_are_locked(self) -> None:
+        """两个曾差点冲突的码锁死：归档 ≠ 对端不可达。"""
+        self.assertEqual(ERR_SESSION_ARCHIVED, -32048)
+        self.assertEqual(ERR_PEER_UNREACHABLE, -32042)
+        self.assertNotEqual(ERR_SESSION_ARCHIVED, ERR_PEER_UNREACHABLE)
+        # 且都不是"没有这个会话"（-32040）。
+        self.assertNotIn(ERR_SESSION_ARCHIVED, (ERR_SESSION_NOT_FOUND,))
+
+    def test_archived_code_is_registered_in_map(self) -> None:
+        """码表与常量一致：SESSION_ARCHIVED 在映射里且值相等。"""
+        self.assertEqual(
+            INBOX_ERROR_CODES.get("SESSION_ARCHIVED"), ERR_SESSION_ARCHIVED)
+
+    def test_archived_code_is_not_taken_by_another_name(self) -> None:
+        """-32048 只属于 SESSION_ARCHIVED，没被任何别的名字占用。
+
+        DSH 2026-12-03 建议 + pi m11 同款（专防"分配前没 grep"这个坑：
+        DSH 最初凭印象把归档定成 -32042，而 -32042 已是对端不可达）。
+        断言**源码表本身**（INBOX_ERROR_CODES 是 protocol.py 的导出，
+        不是测试里的抄件），所以将来有人把别的名字指到 -32048 会立刻红。
+        """
+        owners = [
+            name for name, code in INBOX_ERROR_CODES.items()
+            if code == ERR_SESSION_ARCHIVED
+        ]
+        self.assertEqual(
+            owners, ["SESSION_ARCHIVED"],
+            f"-32048 被这些名字占用：{owners}；它只能属于 SESSION_ARCHIVED",
+        )
 
 
 class TestArchivedNeverReclaimed(unittest.TestCase):
