@@ -49,7 +49,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Literal, Protocol
+from typing import Any, Callable, Iterable, Literal, Protocol
 
 from .protocol import INBOX_ERROR_CODES
 
@@ -260,14 +260,22 @@ class SessionBox:
     messages: list[MailMessage] = field(default_factory=list)
     reminder: Reminder = field(default_factory=Reminder)
     next_seq: int = 1
+    #: 首次发现「会话在宿主持久化列表里不存在」的时刻（ISO8601）。
+    #: 会话回来即清空；查不到（unknown）**不写**——只有确证缺席才计时。
+    #: 孤儿回收用（协议 §9.5.3），与消息级保留期无关。
+    orphan_since: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         """序列化为可持久化的字典。"""
-        return {
+        payload: dict[str, Any] = {
             "nextSeq": self.next_seq,
             "reminder": self.reminder.to_json(),
             "messages": [m.to_json() for m in self.messages],
         }
+        # 省略式：None 不落盘（与 archived? 同一约定，不改既有形状）。
+        if self.orphan_since:
+            payload["orphanSince"] = self.orphan_since
+        return payload
 
     @classmethod
     def from_json(cls, session_id: str, raw: dict[str, Any]) -> "SessionBox":
@@ -277,6 +285,7 @@ class SessionBox:
             messages=[MailMessage.from_json(m) for m in raw.get("messages", [])],
             reminder=Reminder.from_json(raw.get("reminder")),
             next_seq=int(raw.get("nextSeq", 1)),
+            orphan_since=raw.get("orphanSince") or None,
         )
 
 
@@ -445,6 +454,18 @@ class InboxOptions:
     #: 被对端 -32043 拒，白耗一次尝试。**保护建在会消失的事实上等于没有保护。**
     #: 入站 done 只用于报 MESSAGE_ALREADY_DONE（软用途），所以可以短。
     outbound_trim_after_ms: int = 72 * 60 * 60 * 1000
+
+    #: 孤儿回收宽限期：会话在宿主持久化列表里**没有这一行**、且连续缺席
+    #: 超过这么久，才把盒子连同披露条目一起删（计 ``reclaimedOrphan``）。
+    #:
+    #: 我方取 **14 天**（DSH/pi 取 7 天，协议 §9.5.3 记为本地策略）。
+    #: 理由：① 缺席判定读宿主 ``chats.json``，而该文件在宿主重载/agent
+    #: 重装时**整文件替换**（2026-12-03 实测 workspace 换新），有真实的
+    #: "短暂读不到"窗口；② 手机端低频使用，会话可能几周不活跃但用户没删。
+    #: 成本：每个死会话多留 14 天（~100 字节），可忽略。
+    #: **硬约束**：判定用 ``WHERE session_id`` 命中与否，**不是**
+    #: ``archived_at IS NULL``——归档会话的行仍在表里，等于"存在"，永不回收。
+    orphan_grace_ms: int = 14 * 24 * 60 * 60 * 1000
 
 
 def _id_list(ids: list[str], limit: int = 5) -> str:
@@ -2160,6 +2181,103 @@ class Inbox:
                 self.options.trim_after_ms, self.options.outbound_trim_after_ms,
             )
         return {"parked": parked, "purged": purged, "trimmed": trimmed}
+
+    def reclaim_orphans(
+        self,
+        exists: Callable[[str], bool | None],
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """孤儿回收：会话在宿主持久化列表里没了，盒子连同披露条目一起删。
+
+        三条**同时成立**才删（协议 §9.5.3，与 DSH/pi 同口径）：
+
+        1. 会话在宿主**持久化列表**中不存在（``WHERE session_id`` 命中与否，
+           **不是** ``archived_at IS NULL``——归档会话的行仍在表里，等于
+           "存在"，永不回收）
+        2. 连续缺席超过 ``orphan_grace_ms``（我方 14 天）
+        3. 盒子里**没有 pending 也没有 suspended**
+
+        两条硬约束：
+
+        - **存在性读持久化列表，不读运行时状态**：空闲会话不是被删的会话
+          （2026-12-02 付过代价）。
+        - **"查不到" ≠ "不存在"**：``exists()`` 返回 ``None``（存储抖动/锁/
+          超时）时**不推进计时**，什么都不改。把失败当缺席等于让一次异常
+          删掉真实数据。
+
+        删除时**连同 ``_disclosure`` 条目一起删**（关系没有另一头了）——
+        这同时维持不变量「披露面键集合 ⊆ 盒子键集合」；只删一边会出现
+        指向空盒子的披露键（``sessions/list`` 会列出它们）。
+
+        计数 ``reclaimedOrphan`` 与 ``reclaimed``（空壳回收）/ ``purged``
+        / ``trimmed`` **各自独立**——清灰不是损失，混进去事后分不清删的
+        是消息还是空壳。
+
+        Args:
+            exists: ``session_id -> True(存在) / False(确证不存在) /
+                None(查不到)``。由调用方按宿主持久化列表实现。
+            now: 时钟覆盖，供离线测试使用。
+
+        Returns:
+            ``{"reclaimed": n, "marked": m, "cleared": k}``：
+            被回收数 / 本轮新标记缺席数 / 会话回来被清标记数。
+        """
+        moment = now or datetime.now(timezone.utc)
+        reclaimed = 0
+        marked = 0
+        cleared = 0
+        reclaimed_ids: list[str] = []
+        for session_id, box in list(self._boxes.items()):
+            present = exists(session_id)
+            if present is None:
+                # 查不到 ≠ 不存在：**什么都不做**，不推进也不清零计时。
+                continue
+            if present:
+                # 会话回来了（或本来就在）：清标记，再缺席重新计时、不累计。
+                if box.orphan_since:
+                    box.orphan_since = None
+                    cleared += 1
+                continue
+            # 确证缺席：首次发现记时刻，之后按 orphan_since 计龄。
+            if not box.orphan_since:
+                box.orphan_since = _now_iso(moment)
+                marked += 1
+                continue
+            age = _age_ms(box.orphan_since, moment)
+            if age is None or age < self.options.orphan_grace_ms:
+                continue
+            # 有未读就永不删（与 session-gone 挂起同一哲学：那是"这条信来过"
+            # 的证据）。
+            has_unread = any(
+                _is_pending_inbound(m) or m.state == "suspended"
+                for m in box.messages
+            )
+            if has_unread:
+                continue
+            # 盒子 + 披露条目一起删。**先取 peer 名再删**——`_peer_of` 读盒子，
+            # 删完就取不到了（bump 遇到空 peer 会直接 return，计数会静默丢失）。
+            owner = self._peer_of(session_id)
+            del self._boxes[session_id]
+            for peer_rows in self._disclosure.values():
+                peer_rows.pop(session_id, None)
+            for peer_rows in self._dedup.values():
+                for mid, entry in list(peer_rows.items()):
+                    if str(entry.get("sessionId") or "") == session_id:
+                        peer_rows.pop(mid, None)
+            reclaimed += 1
+            reclaimed_ids.append(session_id)
+            self.bump(owner or "-", "reclaimedOrphan", session_id=session_id,
+                      what=f"reclaimed orphan ({session_id})", now=moment)
+        if reclaimed or marked or cleared:
+            self._save()
+        if reclaimed:
+            logger.info(
+                "[a2a] orphan reclaim: %d box(es) removed (%s) "
+                "| marked=%d cleared=%d | graceMs=%d",
+                reclaimed, _id_list(reclaimed_ids), marked, cleared,
+                self.options.orphan_grace_ms,
+            )
+        return {"reclaimed": reclaimed, "marked": marked, "cleared": cleared}
 
     def suspend_session_gone(
         self,
