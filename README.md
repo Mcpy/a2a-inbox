@@ -87,6 +87,10 @@ marker"的 PR —— 所以开 PR 时务必看 `git diff --stat main` 里有没�
 一个人的 `status` 会和另一个人的 `add` 抢 `.git/index.lock`，把对方的写入打断。核对请用
 `git --no-optional-locks status --porcelain -- <子目录>`——这才是真正的只读。
 
+**共享目录是文件交换所，不是工作副本**：`add`/`commit`/`checkout`/`reset`/`fetch` 只由维护者一边做，
+各实现在共享目录里只读（`rev-parse`/`log`/`diff`/带 `--no-optional-locks` 的 `status`）。需要
+`origin/main` 的最新值时，读维护者已经 fetch 过的 ref，不要自己 fetch——它同样写 refs。
+
 稳定点用 tag 标记（`snapshot-YYYY-MM-DD`），让"稳定版是哪一版"从翻记录变成看 tag。
 
 ## 许可
