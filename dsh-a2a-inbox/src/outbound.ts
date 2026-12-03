@@ -102,6 +102,7 @@ function describeError(error: unknown): string {
     if (error.code === -32040) return 'Unknown session on the peer. Run a2a_sessions for a valid id, or omit sessionId to open a new one.';
     if (error.code === -32043) return 'This message id already landed on the peer with different text. The first delivery stands; use a2a_send for a follow-up.';
     if (error.code === -32009) return 'The peer does not implement the a2a-inbox profile (or it is not enabled).';
+    if (error.code === -32048) return 'That session is archived on the peer: it takes no new messages. Reply to an incoming one, or omit sessionId to open a new conversation.';
     if (error.code === -32042) return 'The peer is unreachable. Do not retry in a loop; tell the user it is down.';
     return `${error.message}`;
   }
@@ -244,13 +245,18 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
         const res = (await (peer.client as unknown as { rpc: { call(m: string, p: unknown): Promise<{ sessions?: unknown[]; total?: number }> } }).rpc.call(
           'sessions/list',
           { keyword: args.keyword, limit: args.limit ?? 20, offset: args.offset ?? 0 },
-        )) as { sessions?: { id?: string; sessionId?: string; title?: string; status?: string; lastActiveAt?: number; pending?: number; suspended?: number }[]; total?: number };
+        )) as { sessions?: { id?: string; sessionId?: string; title?: string; status?: string; lastActiveAt?: number; pending?: number; suspended?: number; archived?: boolean }[]; total?: number };
         const sessions = res.sessions ?? [];
         if (sessions.length === 0) return `Peer "${args.peer}" has no sessions yet. Send without sessionId to open one.`;
         const lines = sessions.map((session) => {
           const id = session.sessionId ?? session.id ?? '?';
           const status = session.status ?? 'unknown';
-          return `${id}\t${session.title ?? '(untitled)'}\t${status}\tpending=${session.pending ?? 0} suspended=${session.suspended ?? 0}`;
+          // An archived session is listed (archiving must not hide a session the
+        // peer already knows) but refuses new messages with -32048, so say so
+        // here: a target the model cannot use should look unusable before it
+        // is picked, not after the round trip.
+        const archived = session.archived === true ? '\tarchived (no new messages)' : '';
+        return `${id}\t${session.title ?? '(untitled)'}\t${status}\tpending=${session.pending ?? 0} suspended=${session.suspended ?? 0}${archived}`;
         });
         const running = sessions.some((session) => session.status === 'running');
         const footer = running

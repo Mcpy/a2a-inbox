@@ -365,6 +365,13 @@ export const INBOX_ERROR_CODES = {
   BOX_FULL: -32044,
   MESSAGE_SUSPENDED: -32046,
   MESSAGE_ALREADY_DONE: -32047,
+  /**
+   * The target session exists but is archived on the peer: it accepts no new
+   * messages. Deliberately NOT `-32040`: that one says "no such session", and
+   * the two demand opposite reactions — open a new conversation vs. stop
+   * looking for a better id.
+   */
+  SESSION_ARCHIVED: -32048,
 } as const;
 
 /**

@@ -118,6 +118,14 @@ export interface ServerOptions {
       pending?: number;
       suspended?: number;
       cwd?: string;
+      /**
+       * True when the peer keeps the session out of its working set but still
+       * has it: it stays listed (archiving must not shrink what a peer can
+       * see) and refuses new messages with `-32048`. Omitted when false.
+       * DSH has no archive concept, so this server never sets it -- it is a
+       * pass-through so a client of an archiving peer gets the truth.
+       */
+      archived?: boolean;
     }>;
     /** Size of the caller's visible set before paging (v3 §9.4). */
     total: number;

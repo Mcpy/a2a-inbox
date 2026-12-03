@@ -379,6 +379,13 @@ export declare const INBOX_ERROR_CODES: {
     readonly BOX_FULL: -32044;
     readonly MESSAGE_SUSPENDED: -32046;
     readonly MESSAGE_ALREADY_DONE: -32047;
+    /**
+     * The target session exists but is archived on the peer: it accepts no new
+     * messages. Deliberately NOT `-32040`: that one says "no such session", and
+     * the two demand opposite reactions — open a new conversation vs. stop
+     * looking for a better id.
+     */
+    readonly SESSION_ARCHIVED: -32048;
 };
 /**
  * Map a inbox failure onto its JSON-RPC code.
