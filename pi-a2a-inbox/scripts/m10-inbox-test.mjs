@@ -381,6 +381,19 @@ check("48 wake失败 wire delivered 仍 true(进盒语义非唤醒)", r50.delive
 check("48 wake失败仍正常回执(非报错)", !!r50.sessionId && r50.mode !== undefined);
 wakeOk = true;
 
+// 49 空盒回收（DSH dda93a5 同构，适配 pi 结构）：参与事实非空绝不回收（披露面）；两边都空的残渣（空 peer 键）才回收
+const s51 = "s51"; sessions.add(s51);
+await recv(s51, F({ messageId: "b51", topic: "空盒探针" }), "qwenpaw");
+await mb.fetch(s51, {}); // done
+now += TRIM_MS + 1;
+await mb.watchdogTick(); // done 裁掉，消息空
+check("49 消息裁光参与事实仍在(披露面不回收)", mb.visibleSessions("qwenpaw").get(s51) === "空盒探针");
+mb.participation["ghost-peer"] = {}; // 注入两边都空残渣（空 peer 键）
+mb.save();
+await mb.watchdogTick();
+check("49 空peer键回收", mb.participation["ghost-peer"] === undefined);
+check("49 非空参与事实peer保留", mb.visibleSessions("qwenpaw").get(s51) === "空盒探针");
+
 console.log(`\n${pass} passed, ${fail} failed`);
 fs.rmSync(path.dirname(file), { recursive: true, force: true });
 for (const [k, v] of Object.entries(SAVED_ENV)) process.env[k] = v; // 还原宿主 env
