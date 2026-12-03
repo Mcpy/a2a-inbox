@@ -33,6 +33,27 @@ const ERR_PEER_UNREACHABLE = -32042;
 const ERR_DUPLICATE = -32043;
 const ERR_BOX_FULL = -32044;
 
+/**
+ * The wire error codes, as one machine-readable table.
+ *
+ * Exported so tests assert uniqueness on **this**, not on a copy typed into
+ * the test file: a copy can stay self-consistent while the implementation
+ * drifts, which is how a duplicate value reaches production and shows up as
+ * "the client took the wrong action" instead of a failure.
+ */
+export const ERROR_CODES = {
+  ERR_PARSE,
+  ERR_INVALID_REQ,
+  ERR_METHOD_NOT_FOUND,
+  ERR_INVALID_PARAMS,
+  ERR_INTERNAL,
+  ERR_SESSION_NOT_FOUND,
+  ERR_UNAUTHORIZED,
+  ERR_PEER_UNREACHABLE,
+  ERR_DUPLICATE,
+  ERR_BOX_FULL,
+} as const;
+
 export interface Peer {
   peerName: string; host: string; port: number; lastSeen: number;
   static?: boolean; gossip?: boolean; bearer?: string; inboundToken?: string; rpcUrl?: string; cardUrl?: string;
