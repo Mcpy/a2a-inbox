@@ -49,6 +49,7 @@ from .protocol import (
     ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND,
     ERR_SESSION_NOT_FOUND,
+    ERR_SESSION_ARCHIVED,
     EXTENSION_DESCRIPTION,
     EXTENSION_PARAMS,
     EXT_URI,
@@ -378,7 +379,8 @@ async def handle_send_message(
     # contextId 为空 -> 新建会话；非空但不认识 -> 报错，绝不新建。
     if context_id:
         session_id = context_id
-        if await service.port._chat_id_for(session_id) is None:  # noqa: SLF001
+        chat_id = await service.port._chat_id_for(session_id)  # noqa: SLF001
+        if chat_id is None:
             return _jsonrpc_error(
                 None,
                 ERR_SESSION_NOT_FOUND,
@@ -386,6 +388,19 @@ async def handle_send_message(
                 # 这个名字"，让一次拒绝变成了探测回执。语义不变。
                 "Unknown sessionId on this agent. Run sessions/list for a "
                 "valid id, or omit contextId to open a new session.",
+            )
+        # 归档会话拒绝**新入站**且**不落盒**（协议 §9.5，-32048）：拒绝发生
+        # 在 resolve 之后、receive 之前——与 -32040 同一位置、同一种
+        # "什么都不改"。归档会话在 sessions/list 里仍可见（archived:true），
+        # 旧积压照常走提醒与看门狗——归档只改变"能不能投"，不改变"存不存在"。
+        chat = await service.workspace.chat_manager.get_chat(chat_id)
+        if chat is not None and getattr(chat, "archived_at", None) is not None:
+            return _jsonrpc_error(
+                None,
+                ERR_SESSION_ARCHIVED,
+                "that session is archived on this side: it no longer accepts "
+                "new messages. Ask the other side to unarchive it, or pass "
+                "newSession to open a new conversation.",
             )
     else:
         # 先问去重表：重发不该凭空造一个空会话。
@@ -456,9 +471,10 @@ async def handle_sessions_list(
 
     visible = service.inbox.sessions_for_peer(peer)
     for chat in chats:
-        if chat.archived_at is not None:
-            continue
-        # 口径与 _chat_id_for 一致：列出来的必须都投得进去。
+        # 归档会话**照常列出**（archived:true 标记，协议 §9.4）：归档是本端
+        # 对自己列表的整理，不是对关系的否认——披露面按"有往来的会话"定义，
+        # 不随本端整理动作变化（与"保留期不得改写披露面"同一原则的另一入口）。
+        # 投递侧由 -32048 SESSION_ARCHIVED 挡住（可见可辨不可投）。
         if getattr(chat, "channel", CONSOLE_CHANNEL) != CONSOLE_CHANNEL:
             continue
         # 与该 peer 无关的会话不进列表（也不进 keyword 的检索范围）。
@@ -469,16 +485,18 @@ async def handle_sessions_list(
             continue
         depth = service.inbox.depth(chat.session_id)
         status = await service.port.status(chat.session_id)
-        rows.append(
-            {
-                "sessionId": chat.session_id,
-                "title": title,
-                "status": status,
-                "lastActiveAt": chat.updated_at.isoformat() if chat.updated_at else "",
-                "pending": depth["pending"],
-                "suspended": depth["suspended"],
-            }
-        )
+        row = {
+            "sessionId": chat.session_id,
+            "title": title,
+            "status": status,
+            "lastActiveAt": chat.updated_at.isoformat() if chat.updated_at else "",
+            "pending": depth["pending"],
+            "suspended": depth["suspended"],
+        }
+        # 布尔省略式：只在为真时出现，不改变既有响应的字节形状（协议 §9.4）。
+        if getattr(chat, "archived_at", None) is not None:
+            row["archived"] = True
+        rows.append(row)
 
     rows.sort(key=lambda row: row.get("lastActiveAt") or "", reverse=True)
     total = len(rows)
@@ -511,17 +529,18 @@ async def handle_sessions_get(
         )
     chat = await service.workspace.chat_manager.get_chat(chat_id)
     depth = service.inbox.depth(session_id)
-    return _jsonrpc_result(
-        None,
-        {
-            "sessionId": session_id,
-            "title": service.inbox.peer_topic(session_id, peer) or session_id,
-            "status": await service.port.status(session_id),
-            "lastActiveAt": chat.updated_at.isoformat() if chat and chat.updated_at else "",
-            "pending": depth["pending"],
-            "suspended": depth["suspended"],
-        },
-    )
+    result: dict[str, Any] = {
+        "sessionId": session_id,
+        "title": service.inbox.peer_topic(session_id, peer) or session_id,
+        "status": await service.port.status(session_id),
+        "lastActiveAt": chat.updated_at.isoformat() if chat and chat.updated_at else "",
+        "pending": depth["pending"],
+        "suspended": depth["suspended"],
+    }
+    # 与 list 同一契约：可见即存在（归档会话也正常返回，协议 §9.4）。
+    if chat is not None and getattr(chat, "archived_at", None) is not None:
+        result["archived"] = True
+    return _jsonrpc_result(None, result)
 
 
 async def dispatch_rpc(
