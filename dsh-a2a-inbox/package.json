@@ -1,7 +1,7 @@
 {
-  "name": "@mcpy/dsh-a2a-inbox",
+  "name": "@m-cpy/dsh-a2a-inbox",
   "description": "A2A v1.0 endpoint for DeepSeek Harness with the shared inbox extension: a peer delivers a message and gets an immediate receipt, the agent reads it with a tool and replies explicitly. One config row per relationship; identity comes from the credential alone.",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "keywords": [
     "a2a",
     "agent2agent",

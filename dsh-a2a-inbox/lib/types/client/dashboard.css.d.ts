@@ -10,7 +10,7 @@
  * Class names are prefixed with `a2a-` to avoid collisions with product or
  * third-party styles.
  */
-export declare const DASHBOARD_CSS_ID = "@mcpy/dsh-a2a-inbox/dashboard.css";
+export declare const DASHBOARD_CSS_ID = "@m-cpy/dsh-a2a-inbox/dashboard.css";
 /**
  * Idempotently inject the dashboard stylesheet into <head>. Returns a
  * disposer that removes the tag; safe to call repeatedly (a second call is a

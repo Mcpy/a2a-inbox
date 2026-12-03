@@ -1,6 +1,6 @@
 # dsh-a2a-inbox bundle patch — self-mounting bundle layer.
-# Profile list `@mcpy/dsh-a2a-inbox` in dsh.profile.bundles (via
-# `dsh plugin --profile <profile> add @mcpy/dsh-a2a-inbox`); no manual
+# Profile list `@m-cpy/dsh-a2a-inbox` in dsh.profile.bundles (via
+# `dsh plugin --profile <profile> add @m-cpy/dsh-a2a-inbox`); no manual
 # cordis.patch.yml entry needed. `id` stays stable so user overlays can
 # toggle it; `name` is the published package name and must match
 # package.json. Runtime config (mode, agents, server) lives in the
@@ -9,4 +9,4 @@
 #   - server: { enabled: true, ... } explicitly turns the inbound server on.
 - insert:
     - id: a2a
-      name: '@mcpy/dsh-a2a-inbox'
+      name: '@m-cpy/dsh-a2a-inbox'

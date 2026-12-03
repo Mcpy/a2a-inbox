@@ -19,7 +19,7 @@ DeepSeek Harness（DSH）的 A2A 插件：把本机做成一个 **A2A v1.0** 对
 
 ## 安装
 
-    dsh plugin --profile web add @mcpy/dsh-a2a-inbox
+    dsh plugin --profile web add @m-cpy/dsh-a2a-inbox
     dsh --profile web
 
 设置 → **A2A 连接**。

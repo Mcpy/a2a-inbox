@@ -6,7 +6,7 @@
  * `a2a_inbox_drop`). The box tools need no network: they read this session's
  * own inbox, which is why the same tool text works on every host.
  *
- * @module @mcpy/dsh-a2a-inbox/outbound
+ * @module @m-cpy/dsh-a2a-inbox/outbound
  */
 
 import type { AgentCard, Message, Part } from './protocol.js';

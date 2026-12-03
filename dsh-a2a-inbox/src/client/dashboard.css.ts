@@ -11,7 +11,7 @@
  * third-party styles.
  */
 
-export const DASHBOARD_CSS_ID = '@mcpy/dsh-a2a-inbox/dashboard.css';
+export const DASHBOARD_CSS_ID = '@m-cpy/dsh-a2a-inbox/dashboard.css';
 
 const css = String.raw`
 /* ── layout ─────────────────────────────────────────────── */
@@ -330,7 +330,7 @@ export function injectDashboardStyles(): () => void {
   );
   if (existing) return () => {};
   const tag = document.createElement('style');
-  tag.dataset.plugin = '@mcpy/dsh-a2a-inbox';
+  tag.dataset.plugin = '@m-cpy/dsh-a2a-inbox';
   tag.dataset.pluginCss = DASHBOARD_CSS_ID;
   tag.textContent = css;
   document.head.appendChild(tag);

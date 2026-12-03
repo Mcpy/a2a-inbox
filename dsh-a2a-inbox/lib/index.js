@@ -430,7 +430,7 @@ var A2AClient = class A2AClient {
 * body is only obtainable through `claim()`. Inbound always nudges; an idle
 * session gets a waking nudge, a running session a quiet one.
 *
-* @module @mcpy/dsh-a2a-inbox/inbox
+* @module @m-cpy/dsh-a2a-inbox/inbox
 */
 /** Errors the box raises at tool boundaries, each with a next step. */
 var InboxError = class extends Error {

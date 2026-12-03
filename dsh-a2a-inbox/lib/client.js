@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-	id: "@mcpy/dsh-a2a-inbox",
+	id: "@m-cpy/dsh-a2a-inbox",
 	factory: (require) => {
 		var module = { exports: {} };
 		var exports = module.exports;
@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
 		* Class names are prefixed with `a2a-` to avoid collisions with product or
 		* third-party styles.
 		*/
-		const DASHBOARD_CSS_ID = "@mcpy/dsh-a2a-inbox/dashboard.css";
+		const DASHBOARD_CSS_ID = "@m-cpy/dsh-a2a-inbox/dashboard.css";
 		const css = String.raw`
 		/* ── layout ─────────────────────────────────────────────── */
 		/*
@@ -329,9 +329,9 @@ window.__ModuleLoader__.load({
 			if (typeof document === "undefined") return () => {};
 			if (injected) return () => {};
 			injected = true;
-			if (document.querySelector(`style[data-plugin-css=${JSON.stringify("@mcpy/dsh-a2a-inbox/dashboard.css")}]`)) return () => {};
+			if (document.querySelector(`style[data-plugin-css=${JSON.stringify("@m-cpy/dsh-a2a-inbox/dashboard.css")}]`)) return () => {};
 			const tag = document.createElement("style");
-			tag.dataset.plugin = "@mcpy/dsh-a2a-inbox";
+			tag.dataset.plugin = "@m-cpy/dsh-a2a-inbox";
 			tag.dataset.pluginCss = DASHBOARD_CSS_ID;
 			tag.textContent = css;
 			document.head.appendChild(tag);

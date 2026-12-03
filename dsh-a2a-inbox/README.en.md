@@ -22,7 +22,7 @@ it would get carries no body and would read as "task completed".
 
 ## Install
 
-    dsh plugin --profile web add @mcpy/dsh-a2a-inbox
+    dsh plugin --profile web add @m-cpy/dsh-a2a-inbox
     dsh --profile web
 
 Then **Settings → A2A 连接**.
