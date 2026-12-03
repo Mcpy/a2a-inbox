@@ -1,6 +1,6 @@
 # 私有协作协议 v3：a2a-inbox（消息盒子）
 
-状态：**已实现并实机验收**（2026-12-02）。三套独立实现（DSH / pi / qwenpaw）互测通过，保留期与可观测性口径三家对齐（§9.5.1–§9.5.3、§9.6）；DSH 侧 137 单测 / 38 项离线契约检查
+状态：**已实现并实机验收**（2026-12-02）。三套独立实现（DSH / pi / qwenpaw）互测通过，保留期与可观测性口径三家对齐（§9.5.1–§9.5.3、§9.6）；DSH 侧 176 单测 / 39 项离线契约检查
 取代：`PROTOCOL-v2.md`、`STATUS-2026-11-29-frozen.md` 的协议部分
 配套：`TOOLS-v3-prompts.md`（7 个工具的字面文本）
 定位：**A2A 只当信封，协作语义走私有 extension**
@@ -22,11 +22,11 @@
 | 层 | 名字 | 谁看 |
 |---|---|---|
 | 仓库 / 项目 | `a2a-inbox`（原名 `agent-a2a`，2026-11-30 改） | 人 |
-| 插件包 | `@cpy/dsh-a2a-inbox`、`@cpy/pi-a2a-inbox`（原名 `.../dsh-a2a`、`.../pi-a2a`） | 运维、装插件 |
+| 插件包 | `@m-cpy/dsh-a2a-inbox`、`@m-cpy/pi-a2a-inbox`、`qwenpaw-a2a-inbox`（qwenpaw 侧不带 scope） | 运维、装插件 |
 | 协议 profile | **`a2a-inbox` / v1** | 双方服务器（`capabilities.extensions`） |
 | extension URI | `https://a2a-inbox.local/ext/a2a-inbox/v1` | 协议字段 |
 | 工具前缀 | `a2a_*`（不改） | 模型 |
-| 包版本 | `0.4.0`（语义断代：从"转发 A2A 任务"改为"收件箱投递"） | — |
+| 包版本 | DSH `0.6.0` / pi `0.5.0` / qwenpaw `0.1.0`（**0.4.0 起语义断代**：从"转发 A2A 任务"改为"收件箱投递"） | — |
 
 包名保留的理由：它仍然是 A2A agent（agent card + JSON-RPC + `required` extension 都是规范允许的写法），"A2A"这个身份比内部的 inbox 实现更重要；具体 profile 用 extension URI 与版本区分，不用包名区分。
 
@@ -864,7 +864,7 @@ A2A 本身有明确的入站/出站方向，但**配置只写一次**：一段�
 - 非必回消息消费即完成，无已读回执（已确认接受）
 - `a2a_reply` 只接受 `consuming`，对 `done` 也拒绝（杜绝礼节性续聊）；不加"疑似提问"启发式提醒
 - 工具描述：评审用中文稿（`TOOLS-v3-prompts.md`）为语义基准，开发时翻成英文
-- 命名：包名 `@cpy/dsh-a2a-inbox` / `@cpy/pi-a2a-inbox`；协议 profile 为 `a2a-inbox/v1`；版本 `0.4.0`。实现侧内部标识符同名（`class Inbox`、`inbox.ts`、pi 内部单写者 RPC `inbox/*`）——这些名字**不上线**，只是两边代码自洽
+- 命名：包名 `@m-cpy/dsh-a2a-inbox` / `@m-cpy/pi-a2a-inbox`（qwenpaw 侧 `qwenpaw-a2a-inbox`）；协议 profile 为 `a2a-inbox/v1`；0.4.0 起语义断代。实现侧内部标识符同名（`class Inbox`、`inbox.ts`、pi 内部单写者 RPC `inbox/*`）——这些名字**不上线**，只是两边代码自洽
 - 互操作门面与 `required:true` 互斥，第一阶段只做私有模式（§9.3）
 - pi 评审 4 处补定义已并入：`senderSessionId` 必填、回复出站 id 绑定复用、提醒消费=投递、单写者前提
 - 工程形态按 pi 建议：信封层复用、语义层重写（`envelope.ts` 留，`inbox.ts` 新写，删 task-forwarding）

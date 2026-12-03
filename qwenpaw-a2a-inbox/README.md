@@ -329,16 +329,17 @@ PYTHONPATH=. python -m unittest discover -s tests
 `tests/test_server.py` 覆盖信封层（AgentCard 形状、JSON-RPC 往返、认证、错误码、
 记账时机）；`tests/test_client.py` 覆盖**出站方向**（回执解析、`delivered` 缺失
 即判失败、401/连接失败/`-32040` 的分档、卡片缓存与绑定选择）；
-`tests/test_api.py` 覆盖配置读写、作用域与名单校验。共 87 项。
+`tests/test_api.py` 覆盖配置读写、作用域与名单校验。共 250 项。
 
 ## 联调前置清单
 
-两端都必须是 **0.4.0**（`a2a_reply` 判送达只认回执里的 `ack`，v2 会返回普通 task）。
+两端都必须支持 **`a2a-inbox/v1`（协议 v3）**：扩展 URI 一致、`a2a_reply` 判送达只认 `delivered` 回执。
+**版本号不必相同**——三份实现各自演化（DSH 0.6.0 / pi 0.5.0 / 本实现 0.1.0），可对齐的是协议不是版本。
 
 | 项 | 我这边的状态 |
 |---|---|
 | extension URI | `https://a2a-inbox.local/ext/a2a-inbox/v1`，字段挂在 URI 下的对象里 ✅ |
-| 错误码 | -32601/2 -32040 -32042 -32043 -32045/6/7 与 §9 表逐条一致 ✅ |
+| 错误码 | -32601/2 -32040 -32041 -32042 -32043 -32044 -32045/6/7 **-32048** 与 §9 表逐条一致 ✅ |
 | 回执 | `result.task.artifacts[0].parts[0].data`，含 `delivered`/`sessionId`/`queueDepth`/`mode` ✅ |
 | `mode` 取值 | 本实现为 `nudge-wake`/`queued`/`duplicate`：忙碌时没有 inject 原语，只能排队到轮末，故为 `queued`。不同实现的取值可能不同，该字段仅展示，不影响判定 ⚠️ |
 | peer 出站地址 | **必须填对端 AgentCard URL**，否则 `a2a_send` 与「探测」都无从发起 ❌ |

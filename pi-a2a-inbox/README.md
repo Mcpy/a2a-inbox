@@ -134,11 +134,20 @@ Suspended reasons: `no-reply-3x` / `reply-failed-3x` / `session-gone` / `expired
 |------|---------|
 | `-32040` | Unknown session (never creates) |
 | `-32041` | Unauthorized (HTTP 401; includes ambiguous credential per B rule) |
+| `-32042` | Peer unreachable (connect failure / timeout) |
 | `-32043` | Same id, different body |
 | `-32044` | Box full (cap 1000) |
-| `-32045` | State conflict |
+| `-32045` | Message not pending (already consumed / suspended / done) |
+| `-32046` | Message is suspended (fetch it back before replying) |
+| `-32047` | Message already answered (use `a2a_send` to continue) |
+| `-32048` | Session archived on the peer (exists, takes no new messages) |
 | `-32009` | Extension not activated (URI mismatch / pure-standard client) |
 | `-32602` | Invalid params (body > 32768, missing senderSessionId, …) |
+
+pi has **no archive concept**: it never emits `archived` and never answers `-32048`. It is a
+*consumer* of that code — the client keeps it distinct from `-32040` (retry with another id) and
+`-32042` (peer down, back off), because those three demand opposite reactions. `m11` asserts all
+codes stay unique and that `-32048` is never claimed by another name.
 
 ## Delivery semantics (delivered ≠ woke)
 
