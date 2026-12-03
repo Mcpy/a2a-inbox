@@ -26,6 +26,8 @@ export const STALL_WINDOWS = Number(process.env.A2A_STALL_WINDOWS) > 0 ? Number(
 export const PARK_MS = Number(process.env.A2A_PARK_MS) > 0 ? Number(process.env.A2A_PARK_MS) : 24 * 3600_000; // pending 超此时长没人取→suspended(expired 可逆)（DSH 两级淘汰）
 export const PURGE_MS = Number(process.env.A2A_PURGE_MS) > 0 ? Number(process.env.A2A_PURGE_MS) : 72 * 3600_000; // suspended 超此时长→删 purged（不可逆，计数+日志）
 export const TRIM_MS = Number(process.env.A2A_TRIM_MS) > 0 ? Number(process.env.A2A_TRIM_MS) : 24 * 3600_000; // done 超此时长→裁 trimmed（pi 去重走独立 dedup 账本不读盒子行，故 done 可激进；DSH 读盒子行故下限=去重窗口）
+export const ORPHAN_GRACE_MS = Number(process.env.A2A_ORPHAN_GRACE_MS) > 0 ? Number(process.env.A2A_ORPHAN_GRACE_MS) : 7 * 24 * 3600_000; // 孤儿回收宽限期（DSH PR#9）：会话持久化列表确认缺席超此时长 + 无未读→连参与事实一起删。7 天理由：缺席判定依赖一个可能失败的列表读取，宽限要足以覆盖存储抖动/重启/长期离线
+export const ORPHAN_SCAN_MS = Number(process.env.A2A_ORPHAN_SCAN_MS) > 0 ? Number(process.env.A2A_ORPHAN_SCAN_MS) : 5 * 60_000; // 孤儿扫描周期（DSH 每 5 分钟异步扫一轮，只对已有盒子的会话问存在性，防每 tick I/O 放大）
 // env 覆盖显形（qwenpaw 07dcdbb）：有覆盖才喊（带生效值与来源），无覆盖返回 null 不喊（否则告警变噪音）——抽成函数以便负向断言
 export function envOverrideLine(): string | null {
   if (!(process.env.A2A_WATCHDOG_MS || process.env.A2A_WAKE_COOLDOWN_MS || process.env.A2A_STALL_WINDOWS || process.env.A2A_PARK_MS || process.env.A2A_PURGE_MS || process.env.A2A_TRIM_MS)) return null;
@@ -83,9 +85,9 @@ interface Counters {
   since: number; recv: number; dup: number; returned: number; wakeQueued: number; wakeFail: number;
   susp: Record<string, number>; lastInbound: number; lastClaim: number; lastWakeOk: number;
   rejects: { noToken: number; unknownToken: number; ambiguousToken: number };
-  selfProbes: number; purged: number; trimmed: number;
+  selfProbes: number; purged: number; trimmed: number; reclaimedOrphan: number;
 }
-interface Persisted { messages: BoxMessage[]; dedup: Record<string, DedupEntry>; nudges: Record<string, NudgeState>; counters?: Counters; participation?: Record<string, Record<string, { topic: string; at: number }>> }
+interface Persisted { messages: BoxMessage[]; dedup: Record<string, DedupEntry>; nudges: Record<string, NudgeState>; counters?: Counters; participation?: Record<string, Record<string, { topic: string; at: number }>>; orphanSince?: Record<string, number> }
 interface NudgeState {
   queued: boolean;          // 提醒已入队未投递
   delivered: boolean;       // 本轮已投递（消费）
@@ -104,7 +106,10 @@ export class Inbox {
   private nudges: Record<string, NudgeState> = {};
   // 参与事实（DSH b073169）：谁参与过/最后用什么 topic，从消息行拆出独立存——披露面正确性不该依赖留多少历史（trim 不撤回 A+）
   private participation: Record<string, Record<string, { topic: string; at: number }>> = {};
-  private counters: Counters = { since: 0, recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0 };
+  // 孤儿回收（DSH PR#9）：会话首次确认缺席的时刻；会话回来即清。与空盒回收（reclaimed）分开计数——一个是读不到的空壳，一个是主人没了的房子
+  private orphanSince: Record<string, number> = {};
+  private lastOrphanScan = 0;
+  private counters: Counters = { since: 0, recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0, reclaimedOrphan: 0 };
   private rejectDirty = false;
   private chains = new Map<string, Promise<unknown>>();
   private loaded = false;
@@ -127,10 +132,12 @@ export class Inbox {
       this.dedup = raw.dedup ?? {};
       this.nudges = raw.nudges ?? {};
       this.participation = raw.participation ?? {};
+      this.orphanSince = raw.orphanSince ?? {};
       for (const m of this.messages) if (m.topic) this.noteTraffic(m.peer, this.boxOwner(m), m.topic, m.receivedAt); // 老数据自动迁移
-      this.counters = raw.counters ?? { since: this.deps.now(), recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0 };
+      this.counters = raw.counters ?? { since: this.deps.now(), recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0, reclaimedOrphan: 0 };
       if (this.counters.purged === undefined) this.counters.purged = 0; // 旧账本补字段
       if (this.counters.trimmed === undefined) this.counters.trimmed = 0;
+      if (this.counters.reclaimedOrphan === undefined) this.counters.reclaimedOrphan = 0; // 旧账本补字段
       if (!this.counters.since) this.counters.since = this.deps.now();
       if (!this.counters.rejects) this.counters.rejects = { noToken: 0, unknownToken: 0, ambiguousToken: 0 };
       if (typeof this.counters.selfProbes !== "number") this.counters.selfProbes = 0;
@@ -158,7 +165,7 @@ export class Inbox {
     this.pruneDedup();
   }
   private save() {
-    const data: Persisted = { messages: this.messages, dedup: this.dedup, nudges: this.nudges, counters: this.counters, participation: this.participation };
+    const data: Persisted = { messages: this.messages, dedup: this.dedup, nudges: this.nudges, counters: this.counters, participation: this.participation, orphanSince: this.orphanSince };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(data));
@@ -354,6 +361,7 @@ export class Inbox {
       });
     }
     await this.retentionSweep(now); // 永久残留两级淘汰（DSH）：park 可逆 / purge 不可逆
+    await this.reclaimOrphans(now); // 孤儿回收（DSH PR#9）：会话持久化确认缺席超宽限 + 无未读→连参与事实一起删
   }
 
   // 永久残留淘汰（DSH 两级，语义一致数值可配）：pending 超 PARK_MS 没人取→suspended(expired 可逆 fromSuspended 取回)；suspended 超 PURGE_MS→删 purged+日志
@@ -402,6 +410,42 @@ export class Inbox {
     // 消息裁剪光也绝不回收——删了等于让「留多少历史」静默决定「对端还能看到哪些会话」。pi 只回收两边都空的残渣（空 peer 键 / 无消息的 nudge）。
     for (const peer of Object.keys(this.participation)) {
       if (Object.keys(this.participation[peer] ?? {}).length === 0) { delete this.participation[peer]; changed = true; }
+    }
+    if (changed) this.save();
+  }
+
+  // 孤儿回收（DSH PR#9 同构，适配 pi 结构）：会话在宿主持久化列表确认不存在 + 连续缺席超宽限期 + 无未读 → 连参与事实一起删。
+  // 两条硬约束（比删除逻辑更重要，写进协议文本）：
+  // ① 存在性读持久化列表（pi getSession→SessionManager.listAll 读盘投影），不读活跃注册表——空闲会话不是被删会话（2026-12-02 “空闲会话被误判已删除”代价）。
+  // ② “查不到”≠“不存在”：listAll 失败/抖动/锁/超时/启动中 → unknown，no-op 不推进计时（把失败当缺席＝让一次存储异常删掉真实数据）。
+  private async reclaimOrphans(now: number): Promise<void> {
+    if (now - this.lastOrphanScan < ORPHAN_SCAN_MS) return; // 每 5 分钟扫一轮（DSH），防每 tick 对每会话 listAll 的 I/O 放大
+    this.lastOrphanScan = now;
+    const boxSessions = new Set<string>();
+    for (const peer of Object.keys(this.participation)) for (const sid of Object.keys(this.participation[peer] ?? {})) boxSessions.add(sid);
+    for (const sid of Object.keys(this.nudges)) boxSessions.add(sid);
+    for (const m of this.messages) boxSessions.add(this.boxOwner(m));
+    let changed = false;
+    for (const sid of boxSessions) {
+      let presence: "exists" | "absent" | "unknown";
+      try { presence = (await this.deps.sessionExists(sid)) ? "exists" : "absent"; }
+      catch { presence = "unknown"; } // 硬约束②：失败按未知，不推进计时
+      if (presence === "unknown") continue; // no-op
+      if (presence === "exists") { if (this.orphanSince[sid] !== undefined) { delete this.orphanSince[sid]; changed = true; } continue; } // 会话回来即清标记
+      // absent：推进缺席计时（首次发现缺席的时刻）
+      if (this.orphanSince[sid] === undefined) { this.orphanSince[sid] = now; changed = true; }
+      const unread = this.messages.some(m => this.boxOwner(m) === sid && (m.state === "pending" || m.state === "suspended"));
+      if (unread) continue; // 有未读就永不删（三条同时成立才删）
+      if (now - this.orphanSince[sid] > ORPHAN_GRACE_MS) {
+        // 连参与事实一起删（用户明确要求：会话都没了，那个“关系”已经没有另一头）
+        for (const peer of Object.keys(this.participation)) { if (this.participation[peer]?.[sid]) delete this.participation[peer][sid]; }
+        delete this.nudges[sid];
+        this.messages = this.messages.filter(m => this.boxOwner(m) !== sid);
+        delete this.orphanSince[sid];
+        this.counters.reclaimedOrphan++;
+        this.event(sid, `reclaimedOrphan (session absent > ${Math.round(ORPHAN_GRACE_MS / 86400000)}d, no unread)`);
+        changed = true;
+      }
     }
     if (changed) this.save();
   }
