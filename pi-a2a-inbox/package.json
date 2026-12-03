@@ -33,9 +33,9 @@
     "skills",
     "config.example.json",
     "LICENSE",
+    "NOTICE",
     "README.md",
-    "CHANGELOG.md",
-    "NOTICE"
+    "CHANGELOG.md"
   ],
   "publishConfig": {
     "access": "public"
