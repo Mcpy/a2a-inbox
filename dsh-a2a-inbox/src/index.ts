@@ -1135,6 +1135,46 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
         watchdog.unref?.();
         ctx.effect(() => () => clearInterval(watchdog), 'a2a: inbox watchdog cleanup');
 
+        // Orphan sweep: a box whose session no longer exists eventually goes,
+        // participation facts included. Two rules keep this from eating real
+        // data -- existence is read from the **persistent** store (never the
+        // live agent registry: an idle session is not a deleted one), and a
+        // failed lookup is "unknown", not "gone".
+        let orphanBusy = false;
+        const orphanSweep = setInterval(() => {
+          if (orphanBusy) return;
+          orphanBusy = true;
+          void (async () => {
+            try {
+              const store = probeService(ctx, 'sessionPersistence', 'stat') as
+                | { stat(id: string): Promise<unknown> }
+                | undefined;
+              if (store !== undefined) {
+                for (const sessionId of inbox.boxIds()) {
+                  let exists: boolean | undefined;
+                  try {
+                    exists = (await store.stat(sessionId)) !== undefined;
+                  } catch (error) {
+                    // A store that throws for "not found" and a store that is
+                    // momentarily unreadable must not be confused: only the
+                    // first is evidence of absence.
+                    exists = error instanceof Error && /notfound/i.test(error.name) ? false : undefined;
+                  }
+                  inbox.observeSession(sessionId, exists);
+                }
+              }
+              inbox.reclaimOrphans();
+            } catch {
+              // Observation is best-effort; the watchdog must not stop because
+              // the session store could not be read this round.
+            } finally {
+              orphanBusy = false;
+            }
+          })();
+        }, 5 * 60_000);
+        orphanSweep.unref?.();
+        ctx.effect(() => () => clearInterval(orphanSweep), 'a2a: orphan sweep cleanup');
+
         const server = new A2AServer(
           {
             baseUrl,

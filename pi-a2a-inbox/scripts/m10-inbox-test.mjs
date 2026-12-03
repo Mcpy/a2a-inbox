@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 // env 隔离（qwenpaw 179）：测试自带清 A2A_*，不依赖跑它的人记得清 env（验证手段不能反过来破坏验证）
 const SAVED_ENV = {};
-for (const k of ["A2A_WATCHDOG_MS", "A2A_WAKE_COOLDOWN_MS", "A2A_STALL_WINDOWS", "A2A_STALL_MS", "A2A_PARK_MS", "A2A_PURGE_MS", "A2A_TRIM_MS"]) { if (k in process.env) { SAVED_ENV[k] = process.env[k]; delete process.env[k]; } }
+for (const k of ["A2A_WATCHDOG_MS", "A2A_WAKE_COOLDOWN_MS", "A2A_STALL_WINDOWS", "A2A_STALL_MS", "A2A_PARK_MS", "A2A_PURGE_MS", "A2A_TRIM_MS", "A2A_ORPHAN_GRACE_MS", "A2A_ORPHAN_SCAN_MS"]) { if (k in process.env) { SAVED_ENV[k] = process.env[k]; delete process.env[k]; } }
+// 孤儿回收测试用可控宽限/扫描（1s/1ms），使「有未读永不删」能在未读被 purge 前验证（默认 7 天 > purge 72h 会先 purge）
+process.env.A2A_ORPHAN_GRACE_MS = "1000"; process.env.A2A_ORPHAN_SCAN_MS = "1";
 const jiti = createJiti(import.meta.url, { interopDefault: true });
-const { Inbox, WATCHDOG_MS, WAKE_COOLDOWN_MS, DEDUP_TTL_MS, STALL_WINDOWS, PARK_MS, PURGE_MS, TRIM_MS, envOverrideLine, effectiveConfigLine } = await jiti.import("../extensions/inbox.ts");
+const { Inbox, WATCHDOG_MS, WAKE_COOLDOWN_MS, DEDUP_TTL_MS, STALL_WINDOWS, PARK_MS, PURGE_MS, TRIM_MS, ORPHAN_GRACE_MS, ORPHAN_SCAN_MS, envOverrideLine, effectiveConfigLine } = await jiti.import("../extensions/inbox.ts");
 
 let pass = 0, fail = 0;
 const check = (name, cond) => { if (cond) { pass++; console.log(`✅ ${name}`); } else { fail++; console.log(`❌ ${name}`); } };
@@ -15,6 +17,7 @@ const check = (name, cond) => { if (cond) { pass++; console.log(`✅ ${name}`); 
 const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mbx-")), "a2a-messages.json");
 let now = 1_000_000;
 const sessions = new Set(["s1"]);
+const failSessions = new Set(); // 硬约束②：模拟存在性查询失败（存储抖动）→ unknown
 const busy = new Set();
 const calls = { wake: [], light: [], log: [] };
 let wakeOk = true;
@@ -22,7 +25,7 @@ let created = 0;
 const deps = {
   now: () => now,
   isBusy: (s) => busy.has(s),
-  sessionExists: async (s) => sessions.has(s),
+  sessionExists: async (s) => { if (failSessions.has(s)) throw new Error("storage jitter"); return sessions.has(s); },
   createSession: async () => { created++; const id = `new-${created}`; sessions.add(id); return id; },
   wake: async (s, t) => { calls.wake.push({ s, t }); return wakeOk; },
   light: async (s, t) => { calls.light.push({ s, t }); return true; },
@@ -394,7 +397,50 @@ await mb.watchdogTick();
 check("49 空peer键回收", mb.participation["ghost-peer"] === undefined);
 check("49 非空参与事实peer保留", mb.visibleSessions("qwenpaw").get(s51) === "空盒探针");
 
+// 50 孤儿回收（DSH PR#9）：会话持久化确认缺席超宽限 + 无未读 → 连参与事实一起删；两条硬约束负向断言
+const s52 = "s52"; sessions.add(s52);
+await recv(s52, F({ messageId: "b52", topic: "孤儿探针" }), "dsh");
+await mb.fetch(s52, {}); // done（无未读）
+check("50 前提参与事实可见", mb.visibleSessions("dsh").has(s52));
+sessions.delete(s52); failSessions.add(s52); // 硬约束②：存在性查询失败
+now += ORPHAN_GRACE_MS + ORPHAN_SCAN_MS + 1;
+await mb.watchdogTick();
+check("50 硬约束②查询失败按unknown不删", mb.visibleSessions("dsh").has(s52));
+failSessions.delete(s52); // 失败恢复→确认缺席开始计时
+now += ORPHAN_SCAN_MS + 1;
+await mb.watchdogTick(); // absent，orphanSince=now
+check("50 失败未推进计时(恢复后宽限内仍保留)", mb.visibleSessions("dsh").has(s52));
+now += ORPHAN_GRACE_MS + ORPHAN_SCAN_MS + 1; // 缺席满宽限
+await mb.watchdogTick();
+check("50 缺席满宽限无未读连参与事实一起删", !mb.visibleSessions("dsh").has(s52));
+check("50 reclaimedOrphan独立计数", mb.countersView().reclaimedOrphan >= 1);
+
+// 50b 有未读永不删（缺席满宽限但有 pending → 不删）
+const s53 = "s53"; sessions.add(s53);
+await recv(s53, F({ messageId: "b53", topic: "未读孤儿" }), "dsh"); // pending 未读
+sessions.delete(s53);
+now += ORPHAN_GRACE_MS + ORPHAN_SCAN_MS + 1; // 过宽限但 < 5*WATCHDOG_MS（session-gone 未触发，pending 仍在）
+await mb.watchdogTick();
+check("50 有未读永不删(缺席满宽限仍保留)", mb.visibleSessions("dsh").has(s53) && mb.boxCounts(s53).pendingTotal >= 1);
+
+// 50c 会话回来清标记（再缺席重新计时，不累计回来前的缺席）
+const s54 = "s54"; sessions.add(s54);
+await recv(s54, F({ messageId: "b54", topic: "回来探针" }), "dsh");
+await mb.fetch(s54, {}); // done
+sessions.delete(s54);
+now += ORPHAN_SCAN_MS + 1;
+await mb.watchdogTick(); // absent，orphanSince=T1
+now += Math.floor(ORPHAN_GRACE_MS / 2); // 半个宽限
+sessions.add(s54); // 会话回来
+now += ORPHAN_SCAN_MS + 1;
+await mb.watchdogTick(); // exists → 清 orphanSince
+sessions.delete(s54); // 再缺席
+now += Math.floor(ORPHAN_GRACE_MS / 2) + ORPHAN_SCAN_MS + 1; // 又半个宽限（若未清标记会累计超宽限被删）
+await mb.watchdogTick();
+check("50 会话回来清标记(再缺席重新计时不累计)", mb.visibleSessions("dsh").has(s54));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 fs.rmSync(path.dirname(file), { recursive: true, force: true });
 for (const [k, v] of Object.entries(SAVED_ENV)) process.env[k] = v; // 还原宿主 env
+delete process.env.A2A_ORPHAN_GRACE_MS; delete process.env.A2A_ORPHAN_SCAN_MS; // 清测试设的可控值
 process.exit(fail ? 1 : 0);

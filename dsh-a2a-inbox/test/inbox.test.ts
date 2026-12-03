@@ -398,6 +398,49 @@ describe('inbox: box reclamation', () => {
   });
 });
 
+describe('inbox: orphan boxes', () => {
+  test('a box whose session is gone is reclaimed with its participation facts', () => {
+    const { box } = fixture({ orphanGraceMs: 1000 });
+    box.recordOutbound(S, 'peer-a', '话题', 'm-out-1');
+    const t0 = new Date();
+    box.observeSession(S, false, t0);
+    assert.deepEqual(box.reclaimOrphans(new Date(t0.getTime() + 999)), [], 'still inside the grace window');
+    assert.equal(box.stats().boxes, 1);
+
+    assert.deepEqual(box.reclaimOrphans(new Date(t0.getTime() + 1001)), [S]);
+    assert.equal(box.stats().boxes, 0);
+    assert.equal(box.stats().reclaimedOrphan, 1);
+    assert.equal(box.peerTopic(S, 'peer-a'), undefined, 'the participation record goes with the box');
+  });
+
+  test('"could not tell" never ages a box toward deletion', () => {
+    // The store can be slow, locked, or momentarily unreadable. Treating that
+    // as absence is how a real conversation gets deleted by a timeout.
+    const { box } = fixture({ orphanGraceMs: 1 });
+    box.recordOutbound(S, 'peer-a', '话题', 'm-out-1');
+    box.observeSession(S, undefined, new Date());
+    assert.deepEqual(box.reclaimOrphans(new Date(Date.now() + 60_000)), []);
+    assert.equal(box.stats().boxes, 1);
+  });
+
+  test('an unread row keeps the box alive even when the session is gone', () => {
+    const { box, port } = fixture({ orphanGraceMs: 1 });
+    box.receive(inbound(), port);
+    box.observeSession(S, false, new Date());
+    assert.deepEqual(box.reclaimOrphans(new Date(Date.now() + 60_000)), []);
+    assert.equal(box.stats().boxes, 1, 'pending is evidence of an event, not garbage');
+  });
+
+  test('a session that comes back clears the marker', () => {
+    const { box } = fixture({ orphanGraceMs: 1 });
+    box.recordOutbound(S, 'peer-a', '话题', 'm-out-1');
+    box.observeSession(S, false, new Date());
+    box.observeSession(S, true);
+    assert.deepEqual(box.reclaimOrphans(new Date(Date.now() + 60_000)), []);
+    assert.equal(box.stats().boxes, 1);
+  });
+});
+
 describe('inbox: list', () => {
   test('metadata only, with suspended detail behind a flag', () => {
     const { box, port } = fixture();

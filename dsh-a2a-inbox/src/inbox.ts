@@ -94,6 +94,16 @@ export interface SessionBox {
    * conversation after a day of quiet.
    */
   peers?: Record<string, { topic: string; at: string }>;
+  /**
+   * When the session this box belongs to was first found missing from the
+   * host's persistent session list. Cleared if it comes back.
+   *
+   * Absence is observed, never inferred: the check that sets this must read
+   * the persistent list, not the live agent registry. A session with no running
+   * agent is "not running", not "deleted" -- treating those as the same thing
+   * deleted messages once already (2026-12-02).
+   */
+  orphanSince?: string;
   reminder: ReminderState;
   nextSeq: number;
 }
@@ -173,6 +183,13 @@ export interface InboxOptions {
    * the evidence that a replay is a replay.
    */
   doneTtlMs?: number;
+  /**
+   * How long a box may survive after its session disappeared from the host's
+   * persistent store (default 7 days). Long on purpose: absence is observed
+   * from a list that can fail, so the window is a guard against misreading a
+   * transient "cannot see it" as "it is gone".
+   */
+  orphanGraceMs?: number;
 }
 
 /** Hard cap on pending messages in one box (a peer must not flood a session). */
@@ -206,6 +223,13 @@ export interface InboxCounters {
    * `peers` is kept, because that map is what `sessions/list` reads.
    */
   reclaimed: number;
+  /**
+   * Boxes dropped because the session they belong to no longer exists on this
+   * host. Counted apart from `reclaimed`: that one is residue nobody can read,
+   * this one is history whose owner is gone -- the same "one number cannot
+   * explain three things" rule that keeps `purged` and `trimmed` apart.
+   */
+  reclaimedOrphan: number;
 }
 
 /** Snapshot returned by {@link Inbox.stats}. */
@@ -288,6 +312,7 @@ export class Inbox {
     purged: 0,
     trimmed: 0,
     reclaimed: 0,
+    reclaimedOrphan: 0,
   };
   private since = new Date().toISOString();
   private lastEventAt = new Date().toISOString();
@@ -318,6 +343,7 @@ export class Inbox {
       suspendedTtlMs: options.suspendedTtlMs ?? 72 * 60 * 60_000,
       // Clamped to the dedupe window: trimming a done row earlier would let a
       // replay look like a brand-new message.
+      orphanGraceMs: options.orphanGraceMs ?? 7 * 24 * 60 * 60_000,
       doneTtlMs: Math.max(
         options.doneTtlMs ?? (options.dedupeTtlMs ?? DEFAULTS.dedupeTtlMs),
         options.dedupeTtlMs ?? DEFAULTS.dedupeTtlMs,
@@ -362,6 +388,7 @@ export class Inbox {
           purged: parsed.counters.purged ?? 0,
           trimmed: parsed.counters.trimmed ?? 0,
           reclaimed: parsed.counters.reclaimed ?? 0,
+          reclaimedOrphan: parsed.counters.reclaimedOrphan ?? 0,
         };
       }
       if (typeof parsed.since === 'string') this.since = parsed.since;
@@ -390,6 +417,7 @@ export class Inbox {
           },
           messages: (stored.messages ?? []).map((message) => ({ ...message })),
           ...(stored.peers === undefined ? {} : { peers: { ...stored.peers } }),
+          ...(stored.orphanSince === undefined ? {} : { orphanSince: stored.orphanSince }),
         });
       }
     } catch {
@@ -461,6 +489,7 @@ export class Inbox {
         // dropped on every write -- it only looked right until the first
         // restart, when it would fall back to rows that may already be trimmed.
         ...(box.peers === undefined ? {} : { peers: box.peers }),
+        ...(box.orphanSince === undefined ? {} : { orphanSince: box.orphanSince }),
       };
     }
     mkdirSync(dirname(this.file), { recursive: true });
@@ -1412,6 +1441,71 @@ export class Inbox {
    * @param sessionId - local session id.
    * @returns pending and suspended counts.
    */
+  /**
+   * Sessions that currently own a box. Listing them is how a caller learns
+   * which ids it should ask the host about; this never creates a box.
+   */
+  boxIds(): string[] {
+    return [...this.boxes.keys()];
+  }
+
+  /**
+   * Record whether the session behind one box still exists on the host.
+   *
+   * `undefined` means "could not tell" and is deliberately a no-op: an
+   * unreachable or slow store must not age a box toward deletion. The caller
+   * is responsible for asking a **persistent** list -- asking the live agent
+   * registry would call every idle session dead (2026-12-02).
+   * @param sessionId - local session id.
+   * @param exists - observed existence; `undefined` when the host could not answer.
+   * @param now - clock override for tests.
+   */
+  observeSession(sessionId: string, exists: boolean | undefined, now = new Date()): void {
+    if (exists === undefined) return;
+    const box = this.boxes.get(sessionId);
+    if (box === undefined) return;
+    if (exists) {
+      if (box.orphanSince !== undefined) {
+        delete box.orphanSince;
+        this.save();
+      }
+      return;
+    }
+    if (box.orphanSince === undefined) {
+      box.orphanSince = now.toISOString();
+      this.save();
+    }
+  }
+
+  /**
+   * Drop boxes whose session has been missing for longer than the grace
+   * window, **together with their participation facts**.
+   *
+   * A box outliving its session is not evidence any more: nobody can read it,
+   * and the participation record only points at a conversation that cannot
+   * come back. Keeping it forever is how a store grows a graveyard.
+   *
+   * Anything unread stays: a `pending` or `suspended` row is the record that
+   * mail arrived and nobody took it -- deleting that would make a real event
+   * disappear along with the dead session.
+   * @param now - clock override for tests.
+   * @returns the session ids that were dropped.
+   */
+  reclaimOrphans(now = new Date()): string[] {
+    const gone: string[] = [];
+    for (const box of this.boxes.values()) {
+      if (box.orphanSince === undefined) continue;
+      if (now.getTime() - Date.parse(box.orphanSince) < this.options.orphanGraceMs) continue;
+      if (box.messages.some((message) => message.state === 'pending' || message.state === 'suspended')) continue;
+      this.boxes.delete(box.sessionId);
+      this.counters.reclaimedOrphan += 1;
+      gone.push(box.sessionId);
+      this.note('box reclaimed: session gone, participation facts dropped with it', { session: box.sessionId });
+      this.save();
+    }
+    return gone;
+  }
+
   depth(sessionId: string): { pending: number; suspended: number } {
     const all = this.boxes.get(sessionId)?.messages ?? [];
     return {
@@ -1427,4 +1521,5 @@ interface StoredBox {
   reminder?: Partial<ReminderState>;
   messages?: MailMessage[];
   peers?: Record<string, { topic: string; at: string }>;
+  orphanSince?: string;
 }
