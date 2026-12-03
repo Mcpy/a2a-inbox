@@ -45,7 +45,16 @@ static URL peers (no discovery daemon)
 
 ## Install
 
-pi loads this as a **package** (path-based). Add the repo path to `~/.pi/agent/settings.json` `packages`, or `pi install /path/to/pi-a2a-inbox`. The package bundles the extension (`./extensions`) and a skill (`./skills/pi-a2a-inbox`). No native dependency, no mDNS daemon.
+pi loads this as a **package**. From the public monorepo:
+
+```bash
+git clone https://github.com/Mcpy/a2a-inbox
+pi install ./a2a-inbox/pi-a2a-inbox
+```
+
+Or add the path to `~/.pi/agent/settings.json` `packages`. The package bundles the extension (`./extensions`) and a skill (`./skills/pi-a2a-inbox`). No native dependency, no mDNS daemon; host packages (`@earendil-works/pi-coding-agent`, `typebox`) are provided by pi.
+
+Once published to npm, a shorter form will be available: `pi install npm:@m-cpy/pi-a2a-inbox` (and it will appear in the [Pi package gallery](https://pi.dev/packages)).
 
 ## Configure
 
