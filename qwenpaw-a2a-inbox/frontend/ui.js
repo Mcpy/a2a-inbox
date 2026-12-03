@@ -158,6 +158,7 @@
       pairOk: "",
       needsReply: "需回复",
       noBody: "（无正文）",
+      inboxEmpty: "（盒子是空的，没有待处理消息）",
       remaining: "盒子里还有 %n 条待处理",
       delivered: "已送达",
       notDelivered: "未送达",
@@ -353,6 +354,7 @@
       pairOk: "",
       needsReply: "needs a reply",
       noBody: "(no body)",
+      inboxEmpty: "(inbox empty, nothing to take)",
       remaining: "%n still pending in the box",
       delivered: "Delivered",
       notDelivered: "Not delivered",
@@ -1146,21 +1148,160 @@
     if (typeof value !== "string") return value;
     var txt = value.trim();
     if (txt.charAt(0) !== "{" && txt.charAt(0) !== "[") return value;
-    try { return JSON.parse(txt); } catch (err) { return value; }
+    try { return JSON.parse(txt); } catch (err) {
+      // 工具结果常见形态 = 「JSON + 空行 + Hints/提示词」，整体 parse 会失败：
+      // 退回取「空行之前的首段」再试一次（2026-12-03 实测 6792 行 send 结果）。
+      var head = txt.split("\n\n")[0];
+      if (head !== txt) {
+        try { return JSON.parse(head); } catch (err2) { return value; }
+      }
+      return value;
+    }
+  }
+
+  // 诊断卡：任何解析失败/未知形状都渲染原文前若干字符——
+  // 「卡片消失」是最坏的失败模式（2026-12-03 实测：证据化 return null
+  // 在真实形状下全部命中，连原本能显示的都没了）。展示诊断信息既不误导
+  // 又给下一步修复提供一手形状数据。
+  function diagCard(toolName, payload, note) {
+    var topKeys = payload && typeof payload === "object"
+      ? Object.keys(payload).join(", ") : typeof payload;
+    var raw = typeof payload === "string" ? payload
+      : JSON.stringify(payload);
+    raw = raw || "";
+    var show = raw.length > 600 ? raw.slice(0, 600) + " …" : raw;
+    return e("div", { className: "a2ai-card a2ai-card-static" },
+      e("div", { className: "a2ai-card-head" },
+        e("h3", { className: "a2ai-card-name" }, toolName),
+        e(Tag, { color: "default" }, note || "原始结果")),
+      e("div", { className: "a2ai-card-meta" }, "字段: " + (topKeys || "空")),
+      e("div", { style: { whiteSpace: "pre-wrap", wordBreak: "break-word",
+        fontSize: "12px", color: "var(--app-text-secondary)", maxHeight: "220px",
+        overflow: "auto" } }, show));
+  }
+
+  // 宿主聊天信封解包（2026-12-03 修复）：聊天里的工具调用消息形状是
+  // { content: [ {type:"tool_call", data:{name, arguments}},
+  //              {type:"*_call_output", data:{output}} ] }，
+  // 而 payloadOf 旧逻辑 pick() 会命中 props.content（原始数组）当 payload 用
+  // ⇒ fetch 显示「（无正文）」、send 显示「未送达」（实际都成功）。
+  // 这里从信封里取出 output（工具真实结果）与 arguments（调用参数）。
+  // output 归一化：可能是数组 [{type:"text",text:"…"}]、数组的 JSON 字符串
+  // （历史重载双包装）、或纯文本 —— 统一剥到最内层 text 字符串。
+  function normalizeToolOutput(v) {
+    if (typeof v === "string") {
+      var tv = v.trim();
+      if (tv.charAt(0) === "[") {
+        try { return normalizeToolOutput(JSON.parse(tv)); } catch (err) { /* 非数组 JSON */ }
+      }
+      return v;
+    }
+    if (Array.isArray(v)) {
+      for (var i = 0; i < v.length; i += 1) {
+        var p = v[i];
+        if (p && typeof p.text === "string") return p.text;
+      }
+      return null;
+    }
+    return v;
+  }
+
+  function unwrapHostEnvelope(props) {
+    var data = props && props.data;
+    if (!data || !Array.isArray(data.content)) return null;
+    var args = null, output = null, state = null, i, entry, type, isCall, isOut, dd;
+    for (i = 0; i < data.content.length; i += 1) {
+      entry = data.content[i];
+      if (!entry) continue;
+      dd = entry.data;
+      // 形状一（历史重载 / 运行时 data 项）：{type:"data", data:{name, arguments|output}}
+      // type="data" 无任何类型线索，只能靠键 presence 区分。
+      if (dd && dd.name !== undefined) {
+        if (args === null && dd.arguments !== undefined) args = parseMaybe(dd.arguments);
+        if (output === null && dd.output !== undefined) {
+          output = normalizeToolOutput(dd.output);
+          state = entry.state || dd.state || null;
+        }
+        continue;
+      }
+      // 形状二：持久化 tool_call / tool_result（input/output 在顶层）
+      type = String(entry.type || "").toLowerCase();
+      isCall = type.indexOf("call") >= 0 && type.indexOf("output") < 0;
+      isOut = type.indexOf("output") >= 0 || type === "tool_result";
+      if (isCall && args === null) {
+        if (entry.arguments !== undefined) args = parseMaybe(entry.arguments);
+        else if (entry.input !== undefined) args = parseMaybe(entry.input);
+        else if (dd && dd.input !== undefined) args = parseMaybe(dd.input);
+      }
+      if (isOut && output === null) {
+        if (entry.output !== undefined) output = entry.output;
+        else if (dd && dd.output !== undefined) output = dd.output;
+        output = normalizeToolOutput(output);
+        state = entry.state || (dd && dd.state) || null;
+      }
+    }
+    if (output === undefined || output === null) return null;
+    return { args: args, output: output, state: state };
+  }
+
+  // SDK 结果信封解包：工具结果常见 {content:[{type:"text",text:"<json>"}]}。
+  function unwrapSdkEnvelope(v) {
+    if (v && typeof v === "object" && Array.isArray(v.content) && !v.messages && !v.delivered && !v.ok) {
+      for (var i = 0; i < v.content.length; i += 1) {
+        var part = v.content[i];
+        if (part && part.type === "text" && typeof part.text === "string") {
+          // text 常见两种：纯 JSON；「JSON + 空行 + 提示词」。后者先取首段。
+          var txt = part.text.trim();
+          if (txt.charAt(0) === "{") {
+            var head = txt.split("\n\n")[0];
+            var parsed = parseMaybe(head);
+            if (parsed && typeof parsed === "object") return parsed;
+          }
+          return parseMaybe(part.text);
+        }
+      }
+    }
+    return v;
   }
 
   function payloadOf(props) {
-    var v = pick(props, ["result", "output", "content", "data", "arguments", "args", "params", "text"]);
+    // 首选：宿主聊天信封（tool_call + *_call_output）
+    var env = unwrapHostEnvelope(props);
+    if (env !== null) {
+      var parsedOut = parseMaybe(env.output);
+      parsedOut = unwrapSdkEnvelope(parsedOut);
+      if (typeof parsedOut === "string") {
+        var pj = parseMaybe(parsedOut);
+        if (pj && typeof pj === "object") parsedOut = pj;
+      }
+      if (parsedOut && typeof parsedOut === "object" && !Array.isArray(parsedOut)) {
+        if (env.args && typeof env.args === "object") {
+          parsedOut._args = env.args;  // 卡片可展示调用参数（peer/topic 等）
+        }
+        if (env.state === "error" || parsedOut.state === "error") {
+          parsedOut._error = true;
+        }
+        return parsedOut;
+      }
+      if (typeof env.output === "string" && env.output.trim()) {
+        return { _text: env.output, _args: env.args, _error: env.state === "error" };
+      }
+      return { _empty: true, _args: env.args, _error: env.state === "error" };
+    }
+    // 回退：其他宿主/设置页的直接传参形态
+    var v = pick(props, ["result", "output", "data", "arguments", "args", "params", "text"]);
     v = parseMaybe(v);
+    v = unwrapSdkEnvelope(v);
     if (typeof v === "string") {
-      // 返回体常见形态是「JSON + 空行 + 提示词」，取第一段能解析的
-      var head = v.split("\n\n")[0];
-      var parsed = parseMaybe(head);
-      if (parsed && typeof parsed === "object") return parsed;
+      // parseMaybe 内部已处理「JSON + 空行 + Hints」形态（trim + 首段重试）
+      var parsed2 = parseMaybe(v);
+      if (parsed2 && typeof parsed2 === "object") return parsed2;
       return { _text: v };
     }
     return (v && typeof v === "object") ? v : { _text: v === undefined ? "" : String(v) };
   }
+
+  var UI_VER = "v9-" + "ui8e5b1733" + "";
 
   function langOfProps(props) {
     return langOf(pick(props, ["locale", "language"]) || NAV_LANG);
@@ -1171,76 +1312,134 @@
   }
 
   function RenderFetch(props) {
+    try {
     var lang = langOfProps(props);
     var d = payloadOf(props);
     var msgs = d.messages;
     if (!Array.isArray(msgs) || !msgs.length) {
-      return e("div", { className: "a2ai-card a2ai-card-static" },
-        e("div", { className: "a2ai-card-head" }, e("h3", { className: "a2ai-card-name" }, "a2a_inbox_fetch")),
-        e("div", null, d._text || t(lang, "noBody")));
+      // 空盒是正常结果，显示真实状态；其余形状给诊断卡（永不消失）。
+      if (d._empty) {
+        return e("div", { className: "a2ai-card a2ai-card-static" },
+          e("div", { className: "a2ai-card-head" }, e("h3", { className: "a2ai-card-name" }, "a2a_inbox_fetch")),
+          e("div", null, t(lang, "inboxEmpty")));
+      }
+      if (d._text) {
+        var txtAll = String(d._text);
+        var emptyHit = /inbox is empty|nothing to take/i.test(txtAll);
+        return e("div", { className: "a2ai-card a2ai-card-static" },
+          e("div", { className: "a2ai-card-head" }, e("h3", { className: "a2ai-card-name" }, "a2a_inbox_fetch"),
+            e("span", { style: { fontSize: "10px", opacity: 0.55, marginLeft: "8px" } }, UI_VER)),
+          e("div", null, emptyHit ? t(lang, "inboxEmpty") : txtAll.slice(0, 400)),
+          emptyHit ? e("div", { className: "a2ai-field-tip" }, "原文: " + txtAll.slice(0, 160)) : null);
+      }
+      return diagCard("a2a_inbox_fetch", d, "未能识别的结果");
     }
     return e("div", { style: { display: "flex", flexDirection: "column", gap: "10px" } },
       msgs.map(function (m, i) {
         return e("div", { key: i, className: "a2ai-card a2ai-card-static" },
           e("div", { className: "a2ai-card-head" },
             e("h3", { className: "a2ai-card-name" }, m.topic || "—"),
-            m.mustReply ? e(Tag, { color: "orange" }, t(lang, "needsReply")) : null),
+            m.mustReply ? e(Tag, null, t(lang, "needsReply")) : null),
           MetaRow(e(Space, { size: 6, wrap: true },
-            e(Tag, { color: "blue" }, m.from || "?"),
+            e(Tag, null, m.from || "?"),
             e(Text, { style: { fontSize: "11px" } }, m.messageId || ""),
-            m.attempts > 0 ? e(Tag, { color: "red" }, String(m.attempts)) : null)),
+            m.attempts > 0 ? e(Tag, null, String(m.attempts)) : null)),
           e("div", { style: { whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "13px", color: "var(--app-text)" } },
             m.body || t(lang, "noBody")));
       }),
       d.remainingPending ? e("div", { className: "a2ai-field-tip" }, t(lang, "remaining").replace("%n", String(d.remainingPending))) : null);
+    } catch (err) {
+      return diagCard("a2a_inbox_fetch", props && props.data, "渲染错误: " + (err && err.message));
+    }
   }
 
   function RenderList(props) {
+    try {
     var lang = langOfProps(props);
     var d = payloadOf(props);
     var pending = Array.isArray(d.pending) ? d.pending : [];
     return e("div", { className: "a2ai-card a2ai-card-static" },
       e("div", { className: "a2ai-card-head" },
         e("h3", { className: "a2ai-card-name" }, "a2a_inbox_list"),
-        e(Tag, { color: pending.length ? "blue" : "default" }, String(d.pendingTotal || pending.length))),
+        e(Tag, null, String(d.pendingTotal || pending.length))),
       pending.length
         ? e("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
             pending.map(function (row, i) {
               return e("div", { key: i, className: "a2ai-card-meta" },
                 e(Space, { size: 6, wrap: true },
-                  e(Tag, { color: "blue" }, row.from || "?"),
+                  e(Tag, null, row.from || "?"),
                   e(Text, null, row.topic || "—"),
-                  row.mustReply ? e(Tag, { color: "orange" }, t(lang, "needsReply")) : null));
+                  row.mustReply ? e(Tag, null, t(lang, "needsReply")) : null));
             }))
         : e("div", { className: "a2ai-field-tip" }, t(lang, "noPeers") === "noPeers" ? "" : (d._text || "")));
+    } catch (err) {
+      return diagCard("a2a_inbox_list", props && props.data, "渲染错误: " + (err && err.message));
+    }
   }
 
   function RenderSend(props) {
+    try {
     var lang = langOfProps(props);
     var d = payloadOf(props);
+    var args = d._args || {};
+    if (!args.body && args.arguments) args = args.arguments || args;
+    var sub = [args.peer ? "→ " + args.peer : "", args.topic].filter(Boolean).join(" · ");
+    var title = "a2a_send" + (sub ? " · " + sub : "");
+    var badge;
+    if (d.delivered === true) badge = e(Tag, null, t(lang, "delivered"));
+    else if (d.delivered === false) badge = e(Tag, null, t(lang, "notDelivered"));
+    else if (d._error) badge = e(Badge, { status: "error" }, "error");
+    else badge = e(Tag, { color: "default" }, "已提交");
+    var body = String(args.body || "");
+    var showBody = body.length > 500 ? body.slice(0, 500) + " …" : body;
     return e("div", { className: "a2ai-card a2ai-card-static" },
       e("div", { className: "a2ai-card-head" },
-        e("h3", { className: "a2ai-card-name" }, d.sessionId || "a2a_send"),
-        d.mustReply ? e(Tag, { color: "orange" }, t(lang, "needsReply")) : null),
+        e("h3", { className: "a2ai-card-name" }, title,
+          e("span", { style: { fontSize: "10px", opacity: 0.55, marginLeft: "8px", fontWeight: "normal" } }, UI_VER)),
+        args.mustReply || d.mustReply ? e(Tag, null, t(lang, "needsReply")) : null),
       MetaRow(e(Space, { size: 6, wrap: true },
-        d.delivered ? e(Badge, { status: "success" }, t(lang, "delivered")) : e(Badge, { status: "error" }, t(lang, "notDelivered")),
+        badge,
         d.mode ? e(Tag, null, String(d.mode)) : null,
-        d.peerPending ? e(Text, { style: { fontSize: "11px" } }, t(lang, "remaining").replace("%n", String(d.peerPending))) : null)));
+        d.queueDepth ? e(Text, { style: { fontSize: "11px" } }, "对端队列 " + String(d.queueDepth)) : null,
+        d.sessionId ? e(Text, { style: { fontSize: "11px" } }, String(d.sessionId).slice(0, 22)) : null)),
+      showBody ? e("div", { style: { whiteSpace: "pre-wrap", wordBreak: "break-word",
+        fontSize: "13px", color: "var(--app-text)", maxHeight: "200px", overflow: "auto" } }, showBody) : null);
+    } catch (err) {
+      return diagCard("a2a_send", props && props.data, "渲染错误: " + (err && err.message));
+    }
   }
 
   function RenderReply(props) {
+    try {
     var lang = langOfProps(props);
     var d = payloadOf(props);
-    var ok = d.ok !== false && !d.error;
+    var args = d._args || {};
+    var to = d.peer || args.peer || "";
+    var mid = args.messageId || d.messageId || "";
+    var title = "a2a_reply" + (to ? " · → " + to : "") + (mid ? " · " + String(mid).slice(0, 8) : "");
+    var done = d.state === "done" || d.ok === true;
+    var failed = d.state === "error" || !!d.error || d.ok === false;
+    var badge = done ? e(Tag, null, t(lang, "delivered"))
+      : failed ? e(Tag, null, t(lang, "notDelivered"))
+      : e(Tag, null, "已提交");
+    var body = String(args.body || "");
+    var showBody = body.length > 500 ? body.slice(0, 500) + " …" : body;
     return e("div", { className: "a2ai-card a2ai-card-static" },
       e("div", { className: "a2ai-card-head" },
-        e("h3", { className: "a2ai-card-name" }, d.messageId || "a2a_reply"),
-        e(Badge, { status: ok ? "success" : "error" }, ok ? t(lang, "delivered") : t(lang, "notDelivered"))),
+        e("h3", { className: "a2ai-card-name" }, title,
+          e("span", { style: { fontSize: "10px", opacity: 0.55, marginLeft: "8px", fontWeight: "normal" } }, UI_VER)),
+        badge),
       d.attempt ? MetaRow(e(Text, { style: { fontSize: "11px" } }, t(lang, "peerTimeout") + " " + String(d.attempt))) : null,
+      showBody ? e("div", { style: { whiteSpace: "pre-wrap", wordBreak: "break-word",
+        fontSize: "13px", color: "var(--app-text)", maxHeight: "200px", overflow: "auto" } }, showBody) : null,
       d.error ? e("div", { className: "a2ai-field-tip" }, String(d.error)) : null);
+    } catch (err) {
+      return diagCard("a2a_reply", props && props.data, "渲染错误: " + (err && err.message));
+    }
   }
 
   function RenderDrop(props) {
+    try {
     var lang = langOfProps(props);
     var d = payloadOf(props);
     return e("div", { className: "a2ai-card a2ai-card-static" },
@@ -1250,6 +1449,9 @@
       d.rejected && d.rejected.length
         ? e("div", { className: "a2ai-field-tip" }, d.rejected.map(function (r) { return r.messageId + ": " + r.state; }).join(", "))
         : null);
+    } catch (err) {
+      return diagCard("a2a_inbox_drop", props && props.data, "渲染错误: " + (err && err.message));
+    }
   }
   // ── 注册 ────────────────────────────────────────────────────────────────
   function guard(label, fn) {
