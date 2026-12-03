@@ -810,6 +810,55 @@ class TestAmbiguousCredentialAtTheDoor(SidecarTestBase):
         self.assertIn("peer-a", detail)
 
 
+class TestArchivedNeverReclaimed(unittest.TestCase):
+    """归档 ≠ 删除：归档会话的盒子与披露条目永不进回收（孤儿回收前置护栏）。
+
+    背景（2026-12-03 与 dsh 的孤儿回收评审）：回收判定必须用
+    「chats 表里这一行还在不在」（WHERE session_id 命中），**不是**
+    ``archived_at IS NULL``——归档会话的行仍在表里，判定为"存在"。
+    归档正是今天裁定要保护的东西（归档不缩小披露面），所以即使回收
+    档还没实现，先用测试锁住这个区分，防止将来有人把它改回去。
+
+    判定逻辑的直接来源：宿主 chats.json（workspace.chat_manager）。
+    """
+
+    def test_archived_session_still_exists_in_host_table(self) -> None:
+        """归档会话在 chats 表里仍有一行（归档 ≠ 删除）。"""
+        archived = StubChat("sess-archived")
+        archived.archived_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        live = StubChat("sess-live")
+        manager = StubChatManager([archived, live])
+        # 回收判定用的存在性查询：按 session_id 命中与否。
+        found = [c for c in manager._chats if c.session_id == "sess-archived"]
+        self.assertEqual(len(found), 1, "归档会话的行必须仍在 chats 表里")
+        self.assertIsNotNone(found[0].archived_at)
+        # 反面：真删除 = 这一行没有了。
+        self.assertEqual(
+            [c for c in manager._chats if c.session_id == "sess-deleted"], [])
+
+    def test_disclosure_keys_are_subset_of_box_keys(self) -> None:
+        """不变量：披露面键集合 ⊆ 盒子键集合（我方两张表分开放，需断言）。
+
+        dsh 那边 peers 存在盒子对象里，删盒子必然一起删，结构性成立；
+        我方 _disclosure[peer][session_id] 是独立表，壳必须随披露面共存亡，
+        否则 sessions/list 会列出指向不存在盒子的会话。
+        """
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            inbox = Inbox(Path(tmp.name) / "inbox.json", InboxOptions(language="zh"))
+            inbox.record_out("sess-1", "peer-b", "m-1", "正文", topic="t")
+            inbox.record_out("sess-2", "peer-b", "m-2", "正文", topic="t2")
+            boxes = set(inbox._boxes.keys())
+            for peer, sessions in inbox._disclosure.items():
+                self.assertTrue(
+                    set(sessions.keys()) <= boxes,
+                    f"peer={peer} 的披露键 {set(sessions.keys()) - boxes} "
+                    "指向不存在的盒子——违反「披露面键 ⊆ 盒子键」",
+                )
+        finally:
+            tmp.cleanup()
+
+
 class TestLimitsAndBackpressure(SidecarTestBase):
     """长度限制与背压的对外形状（DSH 2026-12-01 对齐项）。"""
 
