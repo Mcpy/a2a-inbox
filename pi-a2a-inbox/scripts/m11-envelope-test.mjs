@@ -1,6 +1,6 @@
 // m11：envelope 信封层集成验收（HTTP/card/SendMessage 回执/单写者降级，mock inbox deps）
 import { createJiti } from "/usr/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti.cjs";
-import fs from "node:fs"; import os from "node:os"; import path from "node:path";
+import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import http from "node:http";
 // env 隔离（qwenpaw 179）：测试自带清 A2A_*，不依赖跑它的人记得清 env
 const SAVED_ENV = {};
 for (const k of ["A2A_WATCHDOG_MS", "A2A_WAKE_COOLDOWN_MS", "A2A_STALL_WINDOWS", "A2A_STALL_MS", "A2A_PARK_MS", "A2A_PURGE_MS", "A2A_TRIM_MS"]) { if (k in process.env) { SAVED_ENV[k] = process.env[k]; delete process.env[k]; } }
@@ -120,6 +120,18 @@ check("validatePeers 重复入站凭据拒绝(B规则)", throws(() => validatePe
 check("validatePeers 重复cardUrl拒绝(I4)", throws(() => validatePeers([{ name: "a", url: "http://x/card", bearer: "ta" }, { name: "b", url: "http://x/card", bearer: "tb" }])));
 check("validatePeers 重复peer名拒绝", throws(() => validatePeers([{ name: "a", url: "http://a/card", bearer: "ta" }, { name: "a", url: "http://a2/card", bearer: "tb" }])));
 check("validatePeers 对称复用单一peer通过", !throws(() => validatePeers([{ name: "a", url: "http://a/card", bearer: "sym", inboundToken: "sym" }])));
+
+// -32048 SESSION_ARCHIVED 客户端容忍（协议增量 adf3e540）：pi 无归档概念永不产出 archived/-32048，
+// 但收到对端 -32048 须保留专用码（不误判 -32042 PEER_UNREACHABLE / -32040 SESSION_NOT_FOUND、不崩）
+const mockArch = http.createServer((req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32048, message: "SESSION_ARCHIVED: target session is archived" } })); });
+await new Promise(r => mockArch.listen(0, "127.0.0.1", r));
+const envA = new Envelope(cfg, mb, () => {});
+envA.peers.set("archived-peer", { name: "archived-peer", rpcUrl: `http://127.0.0.1:${mockArch.address().port}/rpc`, bearer: "x", static: true });
+let caughtA;
+try { await envA.sendMessage("archived-peer", { messageId: "mA", contextId: "s-arch", senderSessionId: "s1", topic: "T", body: "hi", mustReply: false }); } catch (e) { caughtA = e; }
+check("-32048 客户端保留专用码(非-32042/-32040)", caughtA?.code === -32048);
+check("-32048 不崩带原 message", /SESSION_ARCHIVED/.test(caughtA?.message ?? ""));
+mockArch.close();
 
 await env.stop(); await env2.stop();
 console.log(`\n${pass} passed, ${fail} failed`);

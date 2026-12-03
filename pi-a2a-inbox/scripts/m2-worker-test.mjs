@@ -33,6 +33,7 @@ check("list updatedAt 降序", list.every((s, i) => i === 0 || list[i - 1].updat
 check("会话对象形状 id/cwd/createdAt/updatedAt", list.every((s) => typeof s.id === "string" && typeof s.cwd === "string" && typeof s.createdAt === "number" && typeof s.updatedAt === "number"));
 check("updatedAt >= createdAt", list.every((s) => s.updatedAt >= s.createdAt));
 check("updatedAt 为 epoch ms", list.every((s) => s.updatedAt > 1e12));
+check("pi 无归档概念：会话对象永不产出 archived 字段（协议增量 adf3e540）", list.every((s) => !("archived" in s)));
 
 console.log("— sessions/get 读投影 —");
 const one = await getSession(id);
