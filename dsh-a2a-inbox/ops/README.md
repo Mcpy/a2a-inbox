@@ -1,43 +1,24 @@
 # ops
 
-Deployment glue for this fork — things the plugin cannot express through its
-own config, kept here so they survive a rebuild/reinstall.
+联调工具。这里的每个脚本都**只依赖这个仓库**，换台机器 clone 下来就能跑。
 
-| script | purpose | when to run |
+| 脚本 | 用途 | 何时跑 |
 |---|---|---|
-| `patch-dsh-public-routes.mjs` | Adds `/.well-known/agent-card.json` and `/a2a` to `dsh-web-startup-auth`'s `isPublicRoute` list, so peer agents are not stopped by the DSH login gate. | After installing/upgrading `dsh-web-startup-auth`, and after any profile reinstall (the bundle may be re-linked from the store, reverting the edit). Verify with `--check`. |
+| `interop-check.mjs` | 对一个对端跑 v3 inbox 契约检查，默认只读：卡片、鉴权形状（401 + `-32041`）、`sessions/list` 的形状与 `total`、未知会话（`-32040`）。加 `--full --session <id>` 再跑投递契约：发送、幂等重放、同 id 不同正文的拒绝、任务状态。 | 任一端改动后、每次重载或重启后。退出码 0/1/2，可直接当门禁用。 |
 
 ```bash
-# default profile dir: $DSH_HOME/profiles/web
-node ops/patch-dsh-public-routes.mjs            # apply (idempotent)
-node ops/patch-dsh-public-routes.mjs --check    # exit 1 when missing
+# 只读（默认）
+node ops/interop-check.mjs --peer http://peer-host:3080 --token <bearer>
+
+# 写探针：每条都带 marker，对端能认出这是测试流量
+node ops/interop-check.mjs --peer http://peer-host:3080 --token <bearer> \
+     --full --session <session-id>
 ```
 
-`/a2a` still requires the plugin's own `server.authToken` Bearer header; only
-the DSH login gate stops applying to it. `/a2a/api` (dashboard) remains behind
-the login gate.
+`SKIP` 表示那一项在当前状态下没有可验证的东西（对端空闲、目标会话不存在等），**不是失败**。
 
-A `dsh web` restart is required after patching: the gate is created at startup.
+## 为什么这里没有"修宿主"的脚本
 
-| script | purpose | when to run |
-|---|---|---|
-| `interop-check.mjs` | Repeatable A2A contract check against a peer: card, `sessions/list`, `sessions/state` (+heartbeat semantics), `sessions/queue`, `ListTasks`; with `--full --session <id>` it also probes idempotent replay, idempotency conflict, busy-queue/cancel and steer injection. | After any change on either side, and after every reload/restart. Exit code 1 on failure, so it can gate a deploy. |
+把宿主改成本插件能工作的样子（例如给登录网关加公共路由豁免）是**一台机器的部署细节**，不是这个插件的功能：换个人装、换个宿主版本，脚本的前提就变了。这类脚本留在运维现场，不进发布树。
 
-```bash
-# safe, read-only (default)
-node ops/interop-check.mjs --peer http://peer-host:30142 --token "$SECRET"
-
-# write probes: run while the peer is BUSY for the queue/steer checks to be exercised
-node ops/interop-check.mjs --peer http://this-host:3080 --token "$SECRET" \
-     --full --session <peer-session-id>
-```
-
-A `SKIP` line means the peer was idle (queue/steer had nothing to exercise) or the
-target session does not exist yet — it is not a failure.
-
-| script | purpose | when to run |
-|---|---|---|
-| `patch-dsh-turn-end.mjs` | Makes a session loadable when a turn ended without a reason: reader tolerates `reason: null`, writer never appends a null reason. Without it a single bad `turn/end` event makes the whole session unloadable. | After every `dsh` upgrade (`--check` exits 1 when missing), alongside `patch-dsh-public-routes.mjs`. |
-
-Always: check the peer is idle first, and re-run
-`node ops/interop-check.mjs` after the restart.
+同理，`interop-check.mjs` 的旧版本曾探 `sessions/state`、`sessions/queue`、`ListTasks` —— 这些方法 v3 §9.4 已经删除。**探针不能对着已删除的方法继续跑**：对两个健康对端会报 "3 failed"，坏的是尺子不是对端。
