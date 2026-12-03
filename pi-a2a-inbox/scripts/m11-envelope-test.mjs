@@ -6,7 +6,7 @@ const SAVED_ENV = {};
 for (const k of ["A2A_WATCHDOG_MS", "A2A_WAKE_COOLDOWN_MS", "A2A_STALL_WINDOWS", "A2A_STALL_MS", "A2A_PARK_MS", "A2A_PURGE_MS", "A2A_TRIM_MS"]) { if (k in process.env) { SAVED_ENV[k] = process.env[k]; delete process.env[k]; } }
 const jiti = createJiti(import.meta.url, { interopDefault: true, alias: { "@earendil-works/pi-coding-agent": "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js" } });
 const { Inbox, EXT_URI } = await jiti.import("../extensions/inbox.ts");
-const { Envelope } = await jiti.import("../extensions/envelope.ts");
+const { Envelope, ERROR_CODES } = await jiti.import("../extensions/envelope.ts");
 const { validatePeers } = await jiti.import("../extensions/config.ts");
 let pass = 0, fail = 0;
 const check = (n, c) => { if (c) { pass++; console.log(`✅ ${n}`); } else { fail++; console.log(`❌ ${n}`); } };
@@ -132,6 +132,14 @@ try { await envA.sendMessage("archived-peer", { messageId: "mA", contextId: "s-a
 check("-32048 客户端保留专用码(非-32042/-32040)", caughtA?.code === -32048);
 check("-32048 不崩带原 message", /SESSION_ARCHIVED/.test(caughtA?.message ?? ""));
 mockArch.close();
+
+// 码唯一性断言（DSH 教训：码表无类型系统保护，冲突只在生产表现为「客户端做错动作」；分配错误码前 grep 三端）
+// 断言对象是 **源码导出的表**（ERROR_CODES），不是测试里另抄的一份——抄件可以自洽而实现早已漂移
+const codeVals = Object.values(ERROR_CODES);
+check("错误码唯一性（源码表无重复值，防 -32042 类碰撞）", new Set(codeVals).size === codeVals.length);
+check("PEER_UNREACHABLE 仍是 -32042", ERROR_CODES.ERR_PEER_UNREACHABLE === -32042);
+// pi 不定义 SESSION_ARCHIVED（无归档动作），但必须确认这个码没被别处占用
+check("-32048 未被 pi 任何码占用（SESSION_ARCHIVED 专属）", !codeVals.includes(-32048));
 
 await env.stop(); await env2.stop();
 console.log(`\n${pass} passed, ${fail} failed`);
