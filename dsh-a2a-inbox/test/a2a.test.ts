@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { startMockAgent, makeFakeTools, makeFakeWebServer, makeFakeCtx, SKILL_ID } from './fixtures.js';
 import { A2AClient } from '../src/client.js';
 import { fetchAgentCard, pickInterface } from '../src/card.js';
-import { TaskState, A2A_METHODS, A2A_INBOX_EXTENSION_URI } from '../src/protocol.js';
+import { TaskState, A2A_METHODS, A2A_INBOX_EXTENSION_URI, INBOX_ERROR_CODES } from '../src/protocol.js';
 import { Inbox } from '../src/inbox.js';
 import { A2AError } from '../src/errors.js';
 import { A2AServer, TaskStore, createDshAgentExecutor, type AgentRegistryLike } from '../src/server.js';
@@ -940,6 +940,47 @@ test('sessions/get reads `sessionId` and refuses an unknown one with -32040', as
   // SESSION_NOT_FOUND, not TASK_NOT_FOUND: a peer branches on the code, and
   // -32001 means "the task you asked about is gone", which is a different fact.
   assert.equal(JSON.parse(miss.body).error.code, -32040);
+});
+
+test('an archived session stays listed and keeps its marker', async () => {
+  // Archiving is housekeeping on the peer's side; it must not shrink what the
+  // caller can see (PROTOCOL §9.4). The caller has to be able to tell an
+  // archived target apart, because delivery to it answers -32048, not -32040.
+  const { server } = makeMailServer({
+    peerTokens: { 'tok-pi': 'pi' },
+    listSessions: async () => ({
+      sessions: [
+        { sessionId: 'live', title: 'a' },
+        { sessionId: 'old', title: 'b', archived: true },
+      ],
+      total: 2,
+    }),
+  });
+  const list = await server.handle(
+    { method: 'POST', url: '/a2a', headers: { authorization: 'Bearer tok-pi' } },
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'sessions/list', params: {} }),
+  );
+  const listed = JSON.parse(list.body).result;
+  assert.equal(listed.total, 2, 'total counts archived sessions too');
+  assert.equal(listed.sessions[1].archived, true, 'the marker travels to the caller');
+  assert.equal(listed.sessions[0].archived, undefined, 'omitted when not archived');
+
+  const get = await server.handle(
+    { method: 'POST', url: '/a2a', headers: { authorization: 'Bearer tok-pi' } },
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'sessions/get', params: { sessionId: 'old' } }),
+  );
+  assert.equal(JSON.parse(get.body).result.archived, true, 'get answers for an archived session: visible means exists');
+});
+
+test('error codes are unique, and -32048 is SESSION_ARCHIVED', () => {
+  // A duplicate value is invisible until a client acts on the wrong code:
+  // -32042 (unreachable) and "archived" demand opposite reactions. This test
+  // exists because a code was once picked from memory while that very table
+  // sat three lines below in the spec.
+  assert.equal(INBOX_ERROR_CODES.SESSION_ARCHIVED, -32048);
+  assert.equal(INBOX_ERROR_CODES.PEER_UNREACHABLE, -32042, 'the neighbour this one was almost mistaken for');
+  const values = Object.values(INBOX_ERROR_CODES);
+  assert.equal(new Set(values).size, values.length, 'every error code has one meaning');
 });
 
 test('a self-probe is neither an unauthorized attempt nor a peer', async () => {

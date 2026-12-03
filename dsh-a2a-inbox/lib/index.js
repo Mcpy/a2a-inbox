@@ -100,7 +100,14 @@ const INBOX_ERROR_CODES = {
 	/** The target box already holds its maximum pending messages. */
 	BOX_FULL: -32044,
 	MESSAGE_SUSPENDED: -32046,
-	MESSAGE_ALREADY_DONE: -32047
+	MESSAGE_ALREADY_DONE: -32047,
+	/**
+	* The target session exists but is archived on the peer: it accepts no new
+	* messages. Deliberately NOT `-32040`: that one says "no such session", and
+	* the two demand opposite reactions — open a new conversation vs. stop
+	* looking for a better id.
+	*/
+	SESSION_ARCHIVED: -32048
 };
 /**
 * Map a inbox failure onto its JSON-RPC code.
@@ -1448,6 +1455,7 @@ function describeError(error) {
 		if (error.code === -32040) return "Unknown session on the peer. Run a2a_sessions for a valid id, or omit sessionId to open a new one.";
 		if (error.code === -32043) return "This message id already landed on the peer with different text. The first delivery stands; use a2a_send for a follow-up.";
 		if (error.code === -32009) return "The peer does not implement the a2a-inbox profile (or it is not enabled).";
+		if (error.code === -32048) return "That session is archived on the peer: it takes no new messages. Reply to an incoming one, or omit sessionId to open a new conversation.";
 		if (error.code === -32042) return "The peer is unreachable. Do not retry in a loop; tell the user it is down.";
 		return `${error.message}`;
 	}
@@ -1588,7 +1596,8 @@ function registerInboxTools(tools, options) {
 				const lines = sessions.map((session) => {
 					const id = session.sessionId ?? session.id ?? "?";
 					const status = session.status ?? "unknown";
-					return `${id}\t${session.title ?? "(untitled)"}\t${status}\tpending=${session.pending ?? 0} suspended=${session.suspended ?? 0}`;
+					const archived = session.archived === true ? "	archived (no new messages)" : "";
+					return `${id}\t${session.title ?? "(untitled)"}\t${status}\tpending=${session.pending ?? 0} suspended=${session.suspended ?? 0}${archived}`;
 				});
 				const footer = sessions.some((session) => session.status === "running") ? "\nSessions marked running are thinking: a message to them lands in their box and is announced quietly, not read at once." : "";
 				return `${lines.join("\n")}${footer}`;
