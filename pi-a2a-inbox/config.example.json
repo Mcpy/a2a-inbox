@@ -1,0 +1,20 @@
+{
+  "workspace": "my-team",
+  "workspaceSecret": "anonymous-entry-passphrase",
+  "agentId": "",
+  "peerName": "pi",
+  "role": "what this agent does (optional)",
+  "listenPort": 0,
+  "_a2a_comment": "v3 静态 URL peer + per-peer Bearer。workspaceSecret 只是匿名入口(_shared)，不产生 peer 身份；通信靠 peers[] 专属 token。以下可选字段省略即用默认值。",
+  "agentCardPath": "/.well-known/agent-card.json",
+  "rpcPath": "/rpc",
+  "advertiseHost": "",
+  "peers": [
+    {
+      "name": "reviewer",
+      "url": "http://peer-host:8080/.well-known/agent-card.json",
+      "bearer": "出站token（对方会把我认成我的那把）",
+      "inboundToken": "入站token（对方调我方时携带；省略回退 bearer＝对称复用）"
+    }
+  ]
+}

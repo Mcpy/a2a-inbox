@@ -1,0 +1,44 @@
+{
+  "id": "qwenpaw-a2a-inbox",
+  "name": {
+    "zh-CN": "A2A 消息盒",
+    "en-US": "A2A Inbox"
+  },
+  "version": "0.1.0",
+  "type": "general",
+  "description": {
+    "zh-CN": "a2a-inbox 协作协议：把对端发来的消息落进会话寻址的消息盒子，agent 用工具取正文、显式回复。",
+    "en-US": "The a2a-inbox collaboration protocol: inbound peer messages land in a session-addressed inbox; the agent fetches bodies with a tool and replies explicitly."
+  },
+  "author": "cpy",
+  "entry": {
+    "backend": "plugin.py",
+    "frontend": "frontend/ui.js"
+  },
+  "dependencies": [],
+  "sdk": {
+    "version": "1.1.0",
+    "capabilities": [
+      "tools",
+      "resources",
+      "storage",
+      "config"
+    ],
+    "secrets": [
+      "peerTokens",
+      "peers"
+    ]
+  },
+  "qwenpaw_version": {
+    "min": "2.3.0"
+  },
+  "meta": {
+    "keywords": [
+      "a2a",
+      "agent2agent",
+      "inbox",
+      "messaging",
+      "collaboration"
+    ]
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "name": "@mcpy/pi-a2a-inbox",
+  "version": "0.5.0",
+  "description": "A2A peer collaboration for pi — standard A2A v1.0 envelope + inbox extension, static URL peers, per-peer Bearer identity, session continuation",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-skill",
+    "agent",
+    "agent-to-agent",
+    "agent2agent",
+    "collaboration",
+    "a2a",
+    "multi-agent",
+    "inbox"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "bash scripts/typecheck.sh",
+    "test": "bash scripts/run-v3-tests.sh"
+  },
+  "author": "Victor Software House",
+  "files": [
+    "extensions",
+    "skills",
+    "config.example.json",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "dependencies": {}
+}

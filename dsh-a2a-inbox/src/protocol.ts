@@ -1,0 +1,390 @@
+/**
+ * A2A (Agent2Agent) Protocol v1.0 — TypeScript type definitions.
+ *
+ * These types mirror the normative source of truth `specification/a2a.proto`
+ * (package `lf.a2a.v1`) from https://github.com/a2aproject/A2A, v1.0.0.
+ * JSON wire names are camelCase per ProtoJSON serialization; enum values use
+ * SCREAMING_SNAKE_CASE as mandated by A2A v1.0.
+ */
+
+/** The lifecycle states of a Task (a2a.proto `TaskState`). */
+export enum TaskState {
+  UNSPECIFIED = 'TASK_STATE_UNSPECIFIED',
+  SUBMITTED = 'TASK_STATE_SUBMITTED',
+  WORKING = 'TASK_STATE_WORKING',
+  COMPLETED = 'TASK_STATE_COMPLETED',
+  FAILED = 'TASK_STATE_FAILED',
+  CANCELED = 'TASK_STATE_CANCELED',
+  INPUT_REQUIRED = 'TASK_STATE_INPUT_REQUIRED',
+  REJECTED = 'TASK_STATE_REJECTED',
+  AUTH_REQUIRED = 'TASK_STATE_AUTH_REQUIRED',
+}
+
+export type TerminalTaskState =
+  | TaskState.COMPLETED
+  | TaskState.FAILED
+  | TaskState.CANCELED
+  | TaskState.REJECTED;
+
+export type InterruptedTaskState = TaskState.INPUT_REQUIRED | TaskState.AUTH_REQUIRED;
+
+export function isTerminal(state: TaskState): state is TerminalTaskState {
+  return (
+    state === TaskState.COMPLETED ||
+    state === TaskState.FAILED ||
+    state === TaskState.CANCELED ||
+    state === TaskState.REJECTED
+  );
+}
+
+/** The sender of a Message (a2a.proto `Role`). */
+export enum Role {
+  UNSPECIFIED = 'ROLE_UNSPECIFIED',
+  USER = 'ROLE_USER',
+  AGENT = 'ROLE_AGENT',
+}
+
+/**
+ * A section of communication content (a2a.proto `Part`): exactly one of
+ * text / raw / url / data.
+ */
+export type Part =
+  | { text: string; raw?: never; url?: never; data?: never; mediaType?: string; filename?: string; metadata?: Record<string, unknown> }
+  | { raw: string; text?: never; url?: never; data?: never; mediaType?: string; filename?: string; metadata?: Record<string, unknown> }
+  | { url: string; text?: never; raw?: never; data?: never; mediaType?: string; filename?: string; metadata?: Record<string, unknown> }
+  | { data: unknown; text?: never; raw?: never; url?: never; mediaType?: string; filename?: string; metadata?: Record<string, unknown> };
+
+/** One unit of communication between client and server (a2a.proto `Message`). */
+export interface Message {
+  messageId: string;
+  /** Required for server (ROLE_AGENT) messages. */
+  contextId?: string;
+  taskId?: string;
+  role: Role | string;
+  parts: Part[];
+  metadata?: Record<string, unknown>;
+  extensions?: string[];
+  referenceTaskIds?: string[];
+}
+
+/** Task output (a2a.proto `Artifact`). */
+export interface Artifact {
+  artifactId: string;
+  name?: string;
+  parts: Part[];
+  metadata?: Record<string, unknown>;
+  /** Only present in task-artifact-update events. */
+  append?: boolean;
+  lastChunk?: boolean;
+}
+
+/** Status of a task (a2a.proto `TaskStatus`). */
+export interface TaskStatus {
+  state: TaskState | string;
+  message?: Message;
+  /** ISO 8601 timestamp. */
+  timestamp?: string;
+}
+
+/** The core unit of action for A2A (a2a.proto `Task`). */
+export interface Task {
+  id: string;
+  contextId?: string;
+  status: TaskStatus;
+  artifacts?: Artifact[];
+  history?: Message[];
+  metadata?: Record<string, unknown>;
+}
+
+/** Configuration for a send request (a2a.proto `SendMessageConfiguration`). */
+export interface SendMessageConfiguration {
+  acceptedOutputModes?: string[];
+  taskPushNotificationConfig?: TaskPushNotificationConfig;
+  historyLength?: number;
+  returnImmediately?: boolean;
+}
+
+/** Push notification registration (a2a.proto `TaskPushNotificationConfig`). */
+export interface TaskPushNotificationConfig {
+  tenant?: string;
+  id?: string;
+  taskId?: string;
+  url: string;
+  token?: string;
+  authentication?: AuthenticationInfo;
+}
+
+/** Authentication details for push (a2a.proto `AuthenticationInfo`). */
+export interface AuthenticationInfo {
+  scheme: string;
+  credentials?: string;
+}
+
+/** Discriminated stream payloads (a2a.proto `StreamResponse`). */
+export type StreamResponse =
+  | { task: Task; message?: never; statusUpdate?: never; artifactUpdate?: never }
+  | { message: Message; task?: never; statusUpdate?: never; artifactUpdate?: never }
+  | { statusUpdate: TaskStatusUpdateEvent; task?: never; message?: never; artifactUpdate?: never }
+  | { artifactUpdate: TaskArtifactUpdateEvent; task?: never; message?: never; statusUpdate?: never };
+
+export interface TaskStatusUpdateEvent {
+  taskId: string;
+  contextId: string;
+  status: TaskStatus;
+  metadata?: Record<string, unknown>;
+}
+
+export interface TaskArtifactUpdateEvent {
+  taskId: string;
+  contextId: string;
+  artifact: Artifact;
+  append?: boolean;
+  lastChunk?: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+/** Response payload of SendMessage (a2a.proto `SendMessageResponse`). */
+export type SendMessageResponse =
+  | { task: Task; message?: never }
+  | { message: Message; task?: never };
+
+/** A declaration of a protocol extension (a2a.proto `AgentExtension`). */
+export interface AgentExtension {
+  uri: string;
+  description?: string;
+  required?: boolean;
+  params?: Record<string, unknown>;
+}
+
+/** Optional capabilities (a2a.proto `AgentCapabilities`). */
+export interface AgentCapabilities {
+  streaming?: boolean;
+  pushNotifications?: boolean;
+  extensions?: AgentExtension[];
+  extendedAgentCard?: boolean;
+}
+
+/** A distinct capability an agent can perform (a2a.proto `AgentSkill`). */
+export interface AgentSkill {
+  id: string;
+  name: string;
+  description: string;
+  tags?: string[];
+  examples?: string[];
+  inputModes?: string[];
+  outputModes?: string[];
+  securityRequirements?: SecurityRequirement[];
+}
+
+/** OAuth flows supported by an agent (v1.0: code, client-credentials, device-code). */
+export interface OAuthFlows {
+  authorizationCode?: AuthorizationCodeOAuthFlow;
+  clientCredentials?: ClientCredentialsOAuthFlow;
+  deviceCode?: DeviceCodeOAuthFlow;
+}
+
+export interface AuthorizationCodeOAuthFlow {
+  authorizationUrl: string;
+  tokenUrl: string;
+  scopes?: Record<string, string>;
+  refreshUrl?: string;
+  pkceRequired?: boolean;
+}
+
+export interface ClientCredentialsOAuthFlow {
+  tokenUrl: string;
+  scopes?: Record<string, string>;
+}
+
+export interface DeviceCodeOAuthFlow {
+  deviceAuthorizationUrl: string;
+  tokenUrl: string;
+  scopes?: Record<string, string>;
+}
+
+/** Security scheme (v1.0 supports apiKey, http, oauth2, openIdConnect, mutualTls). */
+export type SecurityScheme =
+  | { type: 'apiKey'; name: string; in: 'header' | 'query' | 'cookie'; description?: string }
+  | { type: 'http'; scheme: 'basic' | 'bearer' | 'digest'; bearerFormat?: string; description?: string }
+  | { type: 'oauth2'; flows: OAuthFlows; description?: string }
+  | { type: 'openIdConnect'; openIdConnectUrl: string; description?: string }
+  | { type: 'mutualTls'; description?: string };
+
+export interface SecurityRequirement {
+  /** Map of scheme name → required scopes. */
+  schemes: Record<string, string[]>;
+}
+
+/** The provider of an agent (a2a.proto `AgentProvider`). */
+export interface AgentProvider {
+  url: string;
+  organization: string;
+}
+
+/** JWS signature of an AgentCard (RFC 7515). */
+export interface AgentCardSignature {
+  protected: string;
+  signature: string;
+  header?: Record<string, unknown>;
+}
+
+/** A target URL + transport + protocol version (a2a.proto `AgentInterface`). */
+export interface AgentInterface {
+  url: string;
+  protocolBinding: 'JSONRPC' | 'GRPC' | 'HTTP+JSON' | string;
+  /** Opaque routing value; clients MUST echo it in requests when set. */
+  tenant?: string;
+  protocolVersion: string;
+}
+
+/** Self-describing agent manifest (a2a.proto `AgentCard`). */
+export interface AgentCard {
+  name: string;
+  description: string;
+  version: string;
+  supportedInterfaces: AgentInterface[];
+  provider?: AgentProvider;
+  documentationUrl?: string;
+  capabilities: AgentCapabilities;
+  securitySchemes?: Record<string, SecurityScheme>;
+  securityRequirements?: SecurityRequirement[];
+  defaultInputModes: string[];
+  defaultOutputModes: string[];
+  skills?: AgentSkill[];
+  signatures?: AgentCardSignature[];
+  iconUrl?: string;
+}
+
+/** JSON-RPC 2.0 request/response/error envelopes used by the JSONRPC binding. */
+export interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  method: string;
+  params?: unknown;
+}
+
+export interface JsonRpcSuccess {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result: unknown;
+}
+
+export interface JsonRpcError {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  error: { code: number; message: string; data?: unknown };
+}
+
+export type JsonRpcResponse = JsonRpcSuccess | JsonRpcError;
+
+/** A2A JSON-RPC method names (v1.0 canonical PascalCase as in a2a.proto RPCs). */
+export const A2A_METHODS = {
+  sendMessage: 'SendMessage',
+  sendStreamingMessage: 'SendStreamingMessage',
+  getTask: 'GetTask',
+  listTasks: 'ListTasks',
+  cancelTask: 'CancelTask',
+  subscribeToTask: 'SubscribeToTask',
+  getExtendedAgentCard: 'GetExtendedAgentCard',
+} as const;
+
+/** Standard error codes from the A2A JSON-RPC binding. */
+export const A2A_ERROR_CODES = {
+  INVALID_REQUEST: -32600,
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  INTERNAL_ERROR: -32603,
+  TASK_NOT_FOUND: -32001,
+  TASK_CANCEL_NOT_ALLOWED: -32002,
+  TASK_ALREADY_CANCELED: -32003,
+  AGENT_CARD_NOT_FOUND: -32004,
+  AGENT_CARD_SIGNATURE_INVALID: -32005,
+  CONTEXT_NOT_FOUND: -32006,
+  AUTHENTICATION_REQUIRED: -32007,
+  PUSH_NOTIFICATION_CONFIG_NOT_FOUND: -32008,
+  EXTENSION_NOT_SUPPORTED: -32009,
+  /** Fork extension: same `messageId` replayed with a different payload. */
+  IDEMPOTENCY_CONFLICT: -32012,
+  /** Fork extension: `delivery: 'reject'` and the session is busy. */
+  BUSY: -32013,
+  /** Fork extension: the peer cannot be reached at all (transport). */
+  PEER_UNREACHABLE: -32021,
+  /** Fork extension: the peer answers, but its session stopped progressing. */
+  PEER_STALLED: -32022,
+  /** Fork extension: the peer answers but no longer knows this task (restart). */
+  PEER_LOST_TASK: -32023,
+  UNSUPPORTED_OPERATION: -32010,
+  VERSION_NOT_SUPPORTED: -32011,
+} as const;
+/**
+ * URI of the private collaboration profile this plugin implements: A2A is the
+ * envelope, the inbox is the interaction model. Declared `required` in the
+ * AgentCard so a client that cannot follow the profile fails loudly instead of
+ * misreading a delivery receipt as an answer.
+ */
+export const A2A_INBOX_EXTENSION_URI = 'https://a2a-inbox.local/ext/a2a-inbox/v1';
+
+/** Extension-scoped fields carried under `metadata[A2A_INBOX_EXTENSION_URI]`. */
+export interface InboxMetadata {
+  /** Sender's own session id — the routing target for a reply. Required. */
+  senderSessionId?: string;
+  /** One-line topic; the only part of a message a nudge reveals. */
+  topic?: string;
+  /**
+   * The sender's own name. The receiver cannot infer it from the connection
+   * (every peer looks the same on the wire), and a nudge that says "from DSH"
+   * inside DSH is worse than no attribution at all.
+   */
+  senderName?: string;
+  /** The inbound message this one answers. */
+  replyToMessageId?: string;
+  /** Whether the sender waits for an answer. Default false. */
+  mustReply?: boolean;
+}
+
+/**
+ * Read the inbox payload out of a message.
+ * @param message - inbound A2A message.
+ * @returns the extension payload, or undefined when the profile was not used.
+ */
+export function inboxMetadata(message: Message): InboxMetadata | undefined {
+  const raw = (message.metadata ?? {})[A2A_INBOX_EXTENSION_URI];
+  if (raw === null || typeof raw !== 'object') return undefined;
+  return raw as InboxMetadata;
+}
+
+/** Error codes added by the inbox profile (kept apart from the core set). */
+export const INBOX_ERROR_CODES = {
+  SESSION_NOT_FOUND: -32040,
+  /** Bad/missing bearer on the inbound endpoint (HTTP 401 carries this). */
+  UNAUTHORIZED: -32041,
+  PEER_UNREACHABLE: -32042,
+  DUPLICATE_MESSAGE: -32043,
+  MESSAGE_NOT_PENDING: -32045,
+  /** The target box already holds its maximum pending messages. */
+  BOX_FULL: -32044,
+  MESSAGE_SUSPENDED: -32046,
+  MESSAGE_ALREADY_DONE: -32047,
+} as const;
+
+/**
+ * Map a inbox failure onto its JSON-RPC code.
+ * @param code - inbox-side failure vocabulary.
+ * @returns the numeric JSON-RPC code.
+ */
+export function inboxErrorCode(code: string): number {
+  switch (code) {
+    case 'SESSION_NOT_FOUND':
+      return INBOX_ERROR_CODES.SESSION_NOT_FOUND;
+    case 'DUPLICATE_MESSAGE':
+      return INBOX_ERROR_CODES.DUPLICATE_MESSAGE;
+    case 'MESSAGE_NOT_PENDING':
+      return INBOX_ERROR_CODES.MESSAGE_NOT_PENDING;
+    case 'MESSAGE_SUSPENDED':
+      return INBOX_ERROR_CODES.MESSAGE_SUSPENDED;
+    case 'MESSAGE_ALREADY_DONE':
+      return INBOX_ERROR_CODES.MESSAGE_ALREADY_DONE;
+    default:
+      return A2A_ERROR_CODES.INVALID_PARAMS;
+  }
+}
