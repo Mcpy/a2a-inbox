@@ -36,7 +36,7 @@ v1.4 变更：补三条时序/身份类踩坑（#22–#24：两层归一化、�
 【**协议必须**，不可自由发挥】
 
 - 四态 `pending/consuming/done/suspended`；`attempts` 与 `replyFails` **两个独立计数**
-- `messageId` 幂等去重，**持久化**，TTL 24h（消息表不过期）
+- `messageId` 幂等去重，**持久化**，TTL 24h（**盒子另有保留期**：pending 24h → suspended、suspended 72h 删、done 24h 裁；空壳与会话已消失的盒子按 §9.5.2 回收）
 - 入站一律落 `pending`，正文只能由 fetch 取得；提醒不含正文
 - `mustReply` 默认 `false`（防互回）；非必回消息 fetch 即 `done`
 - `reply` **只接受 `consuming`**；对 `done` 拒绝；出站 reply id 一条入站绑定一个、重试复用
@@ -141,7 +141,9 @@ v1.4 变更：补三条时序/身份类踩坑（#22–#24：两层归一化、�
 | `inboundToken` | 我方配置里的"对方调我时携带的 token"，我据此认对方（与 `bearer` 方向对称） |
 | 共享 `authToken` | 可用，但**映射不到任何 peer**（不能冒充名字） |
 | 盒子文件 | **单写者**：只有持有端口的进程可写 |
-| 去重 TTL | 24h；消息表不过期 |
+| 去重 TTL | 24h（去重读盒子行时，`done` 的裁剪下限 = 去重窗口） |
+| 盒子保留期 | pending 24h → suspended；suspended 72h → 删；done 24h → 裁（各家可配） |
+| 盒子回收 | 空壳（消息空 + 参与事实空 + 提醒复位）→ `reclaimed`；会话已不存在 + 超宽限 + 无未读 → `reclaimedOrphan`（连参与事实一起删） |
 
 **单写者的本质**是"同一时刻只有一个写者"。单进程宿主直接连本地盒子即可；多进程宿主才需要 RPC 路由（把工具调用转发给端口所有者）。**mtime 刷新只是绕过**——它同步读，不同步写、收口与提醒。
 

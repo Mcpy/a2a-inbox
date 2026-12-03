@@ -53,7 +53,7 @@
 
 **description**
 
-> 查看某个对端 agent 已有的会话：`sessionId`、标题、状态（idle/running）、最近活跃、待处理与挂起条数。
+> 查看某个对端 agent 已有的会话：`sessionId`、标题、状态（idle/running）、最近活跃、待处理与挂起条数，以及该会话是否已被对端**归档**。
 > 决定发给哪个会话、或确认一个 `sessionId` 是否存在时用。**不要猜 `sessionId`**：传了不存在的 id 会直接报 `SESSION_NOT_FOUND`，不会自动新建。要新开会话就不传 `sessionId`。
 
 **参数**
@@ -65,7 +65,9 @@
 | `limit` | 默认 20，上限 100 |
 | `offset` | 翻页 |
 
-**返回**：`{sessions:[{sessionId, title, status, lastActiveAt, pending, suspended}], total}`
+**返回**：`{sessions:[{sessionId, title, status, lastActiveAt, pending, suspended, archived?}], total}`
+
+`archived` 只在为真时出现（省略即未归档）。**归档会话照常列出**——归档是对端对自己列表的整理，不是对关系的否认（PROTOCOL §9.4）；但它**不接受新消息**，投递会返回 `-32048`。
 
 **附加提示词**
 
@@ -73,6 +75,7 @@
 |---|---|
 | 结果为空 | `该 peer 还没有会话。发消息时不带 sessionId 即可新建。` |
 | 有 `status=running` | `status=running 的会话正在推理：发给它的消息只会进它的消息盒，不会被立刻读到。` |
+| 有会话带 `archived` | `带 archived 的会话已归档：它在列表里，但不接受新消息（投递会返回 SESSION_ARCHIVED）；要续聊请让对方解档，或不带 sessionId 开新会话。` |
 | 结果被截断 | `共 <total> 个，已显示 <n> 个；用 offset/limit 翻页。` |
 
 ---
@@ -192,6 +195,8 @@
 **重试规则**（实现必须照做）：同一个 `messageId` 的重试要**原样重放同一份正文**——对端按 `(peer, messageId)` + 逐字节正文去重，正文变了会被 `-32043` 拒。所以工具应在**发送前**自检"上次发出去的正文还能不能逐字节复现"，不一致就**本地报错**，别花一次注定失败的往返。
 
 **对方会话已不存在**（`-32040`）：`senderSessionId` 是对方给的路由键，它不在了就回不去。**不许改用对方的其它会话、也不许省略 contextId 新建会话代投**（会投进另一个线程，不可撤销）。按失败计数，三次后挂起，并让用户看见。
+
+**目标会话被归档**（`-32048 SESSION_ARCHIVED`）：会话还在、只是不收新消息。**不要改投别的会话**（那会换一个线程），也不要重试同一目标（归档不会自己解除）。该做的是：让用户知道要对方解档，或用 `a2a_send` 不带 `sessionId` 新开一个会话。`-32048` 与 `-32040` 必须分开处理——前者换 id 也没用，后者换 id 才有用。
 
 **附加提示词**
 

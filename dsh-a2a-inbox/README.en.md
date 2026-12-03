@@ -66,25 +66,22 @@ secret makes "who sent this" undecidable, and is rejected on save.
 
 ## Operations
 
-The scripts below ship with the **repository**, not the npm package (`package.json.files`
+Two scripts ship with the **repository**, not the npm package (`package.json.files`
 does not include `ops/`).
 
     node ops/interop-check.mjs --peer <url> --token <bearer>   # read-only, 7 checks
-    node ops/patch-dsh-public-routes.mjs --check
-    node ops/patch-dsh-turn-end.mjs --check
-    node ops/contract-check.mjs                                # contract table (cross-implementation)
+    node ../ops/contract-check.mjs                             # contract table (39 checks, cross-implementation)
 
-Both patches edit files inside `node_modules` (public routes on the login gate, session turn-end
-reason). Every DSH upgrade, dependency reinstall — or even a `dsh web` restart — can revert them.
-They are **deployment** concerns, and the plugin neither knows nor should know about them. The
-plugin reports only its own protocol facts: at startup it calls its card and its RPC once with a
+**Host-side patches are not here.** Editing `node_modules` to let the login gate through to the
+card and RPC, or to fix a session turn-end reason, is a detail of *this machine*: change the host
+version or the machine and the script's premise is gone. So those stay with the deployment — not in
+this repository, not in the npm package. The plugin reports only its own protocol facts: at startup it calls its card and its RPC once with a
 one-time nonce; the healthy answer is **card 200 / RPC 401**. Anything else means something
 answered before the plugin (login gate, reverse proxy), and the settings page says which two paths
 must be let through.
 
 That check matters because a request stopped upstream never reaches the plugin's ledger: from the
-inside everything looks fine, and only the outside view shows it. Patches must be re-applied after
-every install or upgrade — not once.
+inside everything looks fine, and only the outside view shows it.
 
 CORS is off by default and is not exposed in the panel: A2A is server-to-server, and only a browser
 page calling it directly needs CORS. If you do, set `server.corsOrigins: ["https://your.app"]` in

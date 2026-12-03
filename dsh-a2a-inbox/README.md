@@ -63,23 +63,19 @@ DeepSeek Harness（DSH）的 A2A 插件：把本机做成一个 **A2A v1.0** 对
 
 ## 运维
 
-下面几个脚本随**仓库**提供，不进 npm 发布包（`package.json.files` 不含 `ops/`）：
+两个脚本随**仓库**提供，不进 npm 发布包（`package.json.files` 不含 `ops/`）：
 
     node ops/interop-check.mjs --peer <url> --token <bearer>   # 只读体检，7 项
-    node ops/patch-dsh-public-routes.mjs --check               # 补丁是否还在
-    node ops/patch-dsh-turn-end.mjs --check
-    node ops/contract-check.mjs                                # 契约对表（三份实现互查）
+    node ../ops/contract-check.mjs                             # 契约对表（三份实现互查，39 项）
 
-两个补丁改的是 `node_modules` 里的文件（登录网关放行卡片/RPC 路径、会话终止原因），
-**任何一次 DSH 升级、依赖重装、甚至一次 `dsh web` 重启都可能把它们还原**。它们是**部署侧**的
-事，插件不知道、也不该知道——插件只报告自己的协议事实：
+**宿主侧的补丁不在这里。** 改 `node_modules` 让登录网关放行卡片/RPC 路径、或修会话终止原因，
+是**这台机器**的部署细节：换宿主版本、换机器，脚本的前提就变了，所以它们不进这个仓库、也不进
+npm 包。插件只报告自己的协议事实：
 
 - 启动时用一次性 nonce 打自己的卡片和 RPC，正常应是 **卡片 200 / RPC 401**；
 - 不是这个组合，说明**有东西在插件之前应答**（登录门禁、反代），设置页据此报警并指出该放行哪两个路径。
 
 这条自检之所以重要：被上游拦下的请求根本到不了插件的账本，从里面看一切正常，只有从外面看才看得见。
-
-补丁要在**每次装/升级之后**重新打（不是一次性设置）。
 
 跨域（CORS）默认关闭，界面里也不提供：A2A 是服务端到服务端，只有浏览器页面直接调它才需要 CORS。
 真要开，在 `a2a.json` 写 `server.corsOrigins: ["https://your.app"]`；别用 `*`。
