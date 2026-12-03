@@ -357,6 +357,47 @@ describe('inbox: watchdog', () => {
   });
 });
 
+describe('inbox: box reclamation', () => {
+  test('a box left with nothing is reclaimed', () => {
+    // The realistic producer: `receive` creates the box, then rejects the
+    // message (here: box full). No row and no participation fact is written,
+    // so the entry carries nothing -- this is the residue class, not a
+    // conversation someone could still read.
+    const { box, port } = fixture({ maxPending: 0 });
+    assert.throws(
+      () => box.receive(inbound(), port),
+      (error: unknown) => error instanceof InboxError && error.code === 'BOX_FULL',
+    );
+    assert.equal(box.stats().boxes, 1, 'the failed receive still created the box');
+
+    box.watchdog(port, new Date());
+    assert.equal(box.stats().boxes, 0);
+    assert.equal(box.stats().reclaimed, 1);
+  });
+
+  test('a box that still carries participation facts survives trimming', () => {
+    // Retention trims the finished rows, but `peers` is what `sessions/list`
+    // reads: dropping the box here would let the retention window decide what
+    // the peer can still see (PROTOCOL §9.5.2).
+    const { box, port } = fixture();
+    box.recordOutbound(S, 'peer-a', '接口对齐', 'm-out-1');
+    assert.equal(box.stats().boxes, 1);
+
+    box.watchdog(port, new Date(Date.now() + 25 * 60 * 60_000));
+    assert.equal(box.stats().boxes, 1, 'not reclaimed');
+    assert.equal(box.stats().reclaimed, 0);
+    assert.equal(box.peerTopic(S, 'peer-a'), '接口对齐', 'still visible to that peer');
+  });
+
+  test('a box with live rows is never reclaimed', () => {
+    const { box, port } = fixture();
+    box.receive(inbound(), port);
+    box.watchdog(port, new Date(Date.now() + 25 * 60 * 60_000));
+    assert.equal(box.stats().boxes, 1);
+    assert.equal(box.stats().reclaimed, 0);
+  });
+});
+
 describe('inbox: list', () => {
   test('metadata only, with suspended detail behind a flag', () => {
     const { box, port } = fixture();

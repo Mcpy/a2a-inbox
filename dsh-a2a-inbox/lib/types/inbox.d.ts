@@ -158,6 +158,12 @@ export interface InboxCounters {
     purged: number;
     /** Finished messages trimmed after the history window (growth, not residue). */
     trimmed: number;
+    /**
+     * Boxes dropped because they held nothing at all (no rows, no participation
+     * facts, no reminder). Housekeeping, not loss: a box that still carries
+     * `peers` is kept, because that map is what `sessions/list` reads.
+     */
+    reclaimed: number;
 }
 /** Snapshot returned by {@link Inbox.stats}. */
 export interface InboxStats extends InboxCounters {

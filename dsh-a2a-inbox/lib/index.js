@@ -495,7 +495,8 @@ var Inbox = class {
 		authReject: 0,
 		selfProbes: 0,
 		purged: 0,
-		trimmed: 0
+		trimmed: 0,
+		reclaimed: 0
 	};
 	since = (/* @__PURE__ */ new Date()).toISOString();
 	lastEventAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -552,7 +553,8 @@ var Inbox = class {
 				authReject: parsed.counters.authReject ?? 0,
 				selfProbes: parsed.counters.selfProbes ?? 0,
 				purged: parsed.counters.purged ?? 0,
-				trimmed: parsed.counters.trimmed ?? 0
+				trimmed: parsed.counters.trimmed ?? 0,
+				reclaimed: parsed.counters.reclaimed ?? 0
 			};
 			if (typeof parsed.since === "string") this.since = parsed.since;
 			const restored = parsed;
@@ -951,6 +953,13 @@ var Inbox = class {
 				const listed = aged.doomed.slice(0, 5).join(",") + (aged.doomed.length > 5 ? ",…" : "");
 				this.note(`retention: ${aged.expired} pending -> expired, ${aged.purged} suspended removed${aged.doomed.length > 0 ? ` (${listed})` : ""}, ${aged.trimmed} done trimmed`, { session: box.sessionId });
 				this.save();
+			}
+			if (box.messages.length === 0 && (box.reminder?.state ?? "none") === "none" && (box.peers === void 0 || Object.keys(box.peers).length === 0)) {
+				this.boxes.delete(box.sessionId);
+				this.counters.reclaimed += 1;
+				this.note("box reclaimed: no rows, no peers, no reminder", { session: box.sessionId });
+				this.save();
+				continue;
 			}
 			const pending = this.pending(box);
 			if (pending.length === 0) continue;
