@@ -69,6 +69,16 @@ export interface SessionBox {
         topic: string;
         at: string;
     }>;
+    /**
+     * When the session this box belongs to was first found missing from the
+     * host's persistent session list. Cleared if it comes back.
+     *
+     * Absence is observed, never inferred: the check that sets this must read
+     * the persistent list, not the live agent registry. A session with no running
+     * agent is "not running", not "deleted" -- treating those as the same thing
+     * deleted messages once already (2026-12-02).
+     */
+    orphanSince?: string;
     reminder: ReminderState;
     nextSeq: number;
 }
@@ -133,6 +143,13 @@ export interface InboxOptions {
      * the evidence that a replay is a replay.
      */
     doneTtlMs?: number;
+    /**
+     * How long a box may survive after its session disappeared from the host's
+     * persistent store (default 7 days). Long on purpose: absence is observed
+     * from a list that can fail, so the window is a guard against misreading a
+     * transient "cannot see it" as "it is gone".
+     */
+    orphanGraceMs?: number;
 }
 /** Hard cap on pending messages in one box (a peer must not flood a session). */
 export declare const MAX_PENDING_PER_BOX = 1000;
@@ -164,6 +181,13 @@ export interface InboxCounters {
      * `peers` is kept, because that map is what `sessions/list` reads.
      */
     reclaimed: number;
+    /**
+     * Boxes dropped because the session they belong to no longer exists on this
+     * host. Counted apart from `reclaimed`: that one is residue nobody can read,
+     * this one is history whose owner is gone -- the same "one number cannot
+     * explain three things" rule that keeps `purged` and `trimmed` apart.
+     */
+    reclaimedOrphan: number;
 }
 /** Snapshot returned by {@link Inbox.stats}. */
 export interface InboxStats extends InboxCounters {
@@ -531,6 +555,38 @@ export declare class Inbox {
      * @param sessionId - local session id.
      * @returns pending and suspended counts.
      */
+    /**
+     * Sessions that currently own a box. Listing them is how a caller learns
+     * which ids it should ask the host about; this never creates a box.
+     */
+    boxIds(): string[];
+    /**
+     * Record whether the session behind one box still exists on the host.
+     *
+     * `undefined` means "could not tell" and is deliberately a no-op: an
+     * unreachable or slow store must not age a box toward deletion. The caller
+     * is responsible for asking a **persistent** list -- asking the live agent
+     * registry would call every idle session dead (2026-12-02).
+     * @param sessionId - local session id.
+     * @param exists - observed existence; `undefined` when the host could not answer.
+     * @param now - clock override for tests.
+     */
+    observeSession(sessionId: string, exists: boolean | undefined, now?: Date): void;
+    /**
+     * Drop boxes whose session has been missing for longer than the grace
+     * window, **together with their participation facts**.
+     *
+     * A box outliving its session is not evidence any more: nobody can read it,
+     * and the participation record only points at a conversation that cannot
+     * come back. Keeping it forever is how a store grows a graveyard.
+     *
+     * Anything unread stays: a `pending` or `suspended` row is the record that
+     * mail arrived and nobody took it -- deleting that would make a real event
+     * disappear along with the dead session.
+     * @param now - clock override for tests.
+     * @returns the session ids that were dropped.
+     */
+    reclaimOrphans(now?: Date): string[];
     depth(sessionId: string): {
         pending: number;
         suspended: number;

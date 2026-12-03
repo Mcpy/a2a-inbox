@@ -503,7 +503,8 @@ var Inbox = class {
 		selfProbes: 0,
 		purged: 0,
 		trimmed: 0,
-		reclaimed: 0
+		reclaimed: 0,
+		reclaimedOrphan: 0
 	};
 	since = (/* @__PURE__ */ new Date()).toISOString();
 	lastEventAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -531,6 +532,7 @@ var Inbox = class {
 			stallMs: options.stallMs ?? (options.watchdogMs ?? DEFAULTS.watchdogMs) * 10,
 			pendingTtlMs: options.pendingTtlMs ?? 864e5,
 			suspendedTtlMs: options.suspendedTtlMs ?? 2592e5,
+			orphanGraceMs: options.orphanGraceMs ?? 6048e5,
 			doneTtlMs: Math.max(options.doneTtlMs ?? options.dedupeTtlMs ?? DEFAULTS.dedupeTtlMs, options.dedupeTtlMs ?? DEFAULTS.dedupeTtlMs)
 		};
 		this.load();
@@ -561,7 +563,8 @@ var Inbox = class {
 				selfProbes: parsed.counters.selfProbes ?? 0,
 				purged: parsed.counters.purged ?? 0,
 				trimmed: parsed.counters.trimmed ?? 0,
-				reclaimed: parsed.counters.reclaimed ?? 0
+				reclaimed: parsed.counters.reclaimed ?? 0,
+				reclaimedOrphan: parsed.counters.reclaimedOrphan ?? 0
 			};
 			if (typeof parsed.since === "string") this.since = parsed.since;
 			const restored = parsed;
@@ -582,7 +585,8 @@ var Inbox = class {
 					...stored.reminder?.queuedAt === void 0 ? {} : { queuedAt: stored.reminder.queuedAt }
 				},
 				messages: (stored.messages ?? []).map((message) => ({ ...message })),
-				...stored.peers === void 0 ? {} : { peers: { ...stored.peers } }
+				...stored.peers === void 0 ? {} : { peers: { ...stored.peers } },
+				...stored.orphanSince === void 0 ? {} : { orphanSince: stored.orphanSince }
 			});
 		} catch {
 			return;
@@ -640,7 +644,8 @@ var Inbox = class {
 			nextSeq: box.nextSeq,
 			reminder: box.reminder,
 			messages: box.messages,
-			...box.peers === void 0 ? {} : { peers: box.peers }
+			...box.peers === void 0 ? {} : { peers: box.peers },
+			...box.orphanSince === void 0 ? {} : { orphanSince: box.orphanSince }
 		};
 		mkdirSync(dirname(this.file), { recursive: true });
 		const tmp = join(dirname(this.file), `.${process.pid}.${Date.now()}.tmp`);
@@ -1411,6 +1416,68 @@ var Inbox = class {
 	* @param sessionId - local session id.
 	* @returns pending and suspended counts.
 	*/
+	/**
+	* Sessions that currently own a box. Listing them is how a caller learns
+	* which ids it should ask the host about; this never creates a box.
+	*/
+	boxIds() {
+		return [...this.boxes.keys()];
+	}
+	/**
+	* Record whether the session behind one box still exists on the host.
+	*
+	* `undefined` means "could not tell" and is deliberately a no-op: an
+	* unreachable or slow store must not age a box toward deletion. The caller
+	* is responsible for asking a **persistent** list -- asking the live agent
+	* registry would call every idle session dead (2026-12-02).
+	* @param sessionId - local session id.
+	* @param exists - observed existence; `undefined` when the host could not answer.
+	* @param now - clock override for tests.
+	*/
+	observeSession(sessionId, exists, now = /* @__PURE__ */ new Date()) {
+		if (exists === void 0) return;
+		const box = this.boxes.get(sessionId);
+		if (box === void 0) return;
+		if (exists) {
+			if (box.orphanSince !== void 0) {
+				delete box.orphanSince;
+				this.save();
+			}
+			return;
+		}
+		if (box.orphanSince === void 0) {
+			box.orphanSince = now.toISOString();
+			this.save();
+		}
+	}
+	/**
+	* Drop boxes whose session has been missing for longer than the grace
+	* window, **together with their participation facts**.
+	*
+	* A box outliving its session is not evidence any more: nobody can read it,
+	* and the participation record only points at a conversation that cannot
+	* come back. Keeping it forever is how a store grows a graveyard.
+	*
+	* Anything unread stays: a `pending` or `suspended` row is the record that
+	* mail arrived and nobody took it -- deleting that would make a real event
+	* disappear along with the dead session.
+	* @param now - clock override for tests.
+	* @returns the session ids that were dropped.
+	*/
+	reclaimOrphans(now = /* @__PURE__ */ new Date()) {
+		const gone = [];
+		for (const box of this.boxes.values()) {
+			if (box.orphanSince === void 0) continue;
+			if (now.getTime() - Date.parse(box.orphanSince) < this.options.orphanGraceMs) continue;
+			if (box.messages.some((message) => message.state === "pending" || message.state === "suspended")) continue;
+			this.boxes.delete(box.sessionId);
+			this.counters.reclaimedOrphan += 1;
+			gone.push(box.sessionId);
+			this.note("box reclaimed: session gone, participation facts dropped with it", { session: box.sessionId });
+			this.save();
+		}
+		return gone;
+	}
 	depth(sessionId) {
 		const all = this.boxes.get(sessionId)?.messages ?? [];
 		return {
@@ -4326,6 +4393,30 @@ function apply(ctx, config = {}) {
 				}, 3e4);
 				watchdog.unref?.();
 				ctx.effect(() => () => clearInterval(watchdog), "a2a: inbox watchdog cleanup");
+				let orphanBusy = false;
+				const orphanSweep = setInterval(() => {
+					if (orphanBusy) return;
+					orphanBusy = true;
+					(async () => {
+						try {
+							const store = probeService(ctx, "sessionPersistence", "stat");
+							if (store !== void 0) for (const sessionId of inbox.boxIds()) {
+								let exists;
+								try {
+									exists = await store.stat(sessionId) !== void 0;
+								} catch (error) {
+									exists = error instanceof Error && /notfound/i.test(error.name) ? false : void 0;
+								}
+								inbox.observeSession(sessionId, exists);
+							}
+							inbox.reclaimOrphans();
+						} catch {} finally {
+							orphanBusy = false;
+						}
+					})();
+				}, 3e5);
+				orphanSweep.unref?.();
+				ctx.effect(() => () => clearInterval(orphanSweep), "a2a: orphan sweep cleanup");
 				const server = new A2AServer({
 					baseUrl,
 					agentName: mergedConfig.agentName ?? "DSH Agent",
