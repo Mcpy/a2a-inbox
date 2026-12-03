@@ -200,6 +200,12 @@ export interface InboxCounters {
   purged: number;
   /** Finished messages trimmed after the history window (growth, not residue). */
   trimmed: number;
+  /**
+   * Boxes dropped because they held nothing at all (no rows, no participation
+   * facts, no reminder). Housekeeping, not loss: a box that still carries
+   * `peers` is kept, because that map is what `sessions/list` reads.
+   */
+  reclaimed: number;
 }
 
 /** Snapshot returned by {@link Inbox.stats}. */
@@ -281,6 +287,7 @@ export class Inbox {
     selfProbes: 0,
     purged: 0,
     trimmed: 0,
+    reclaimed: 0,
   };
   private since = new Date().toISOString();
   private lastEventAt = new Date().toISOString();
@@ -354,6 +361,7 @@ export class Inbox {
           selfProbes: parsed.counters.selfProbes ?? 0,
           purged: parsed.counters.purged ?? 0,
           trimmed: parsed.counters.trimmed ?? 0,
+          reclaimed: parsed.counters.reclaimed ?? 0,
         };
       }
       if (typeof parsed.since === 'string') this.since = parsed.since;
@@ -805,8 +813,10 @@ export class Inbox {
     const purged = before - box.messages.length;
     this.counters.purged += purged;
     // Finished rows are history, not residue -- but history also grows without
-    // bound: a busy box keeps every message ever delivered. Trim them after a
-    // week so the file stays proportional to recent work.
+    // bound: a busy box keeps every message ever delivered. Trim them after
+    // the dedupe window (24h by default, and it cannot be shorter: a finished
+    // row is also the evidence that a replay is a replay) so the file stays
+    // proportional to recent work.
     const beforeTrim = box.messages.length;
     box.messages = box.messages.filter((message) => {
       if (message.state !== 'done') return true;
@@ -839,6 +849,28 @@ export class Inbox {
           { session: box.sessionId },
         );
         this.save();
+      }
+      // Reclaim a box that has nothing left to say: no rows, no participation
+      // facts, no reminder in flight. After the retention windows run, that is
+      // the normal end state of a conversation nobody has touched in days, and
+      // keeping thousands of empty entries makes "how many boxes are there"
+      // a number that means nothing.
+      //
+      // A box that still carries `peers` is NOT reclaimed. That map is the
+      // participation record behind `sessions/list` (PROTOCOL §9.5.2): dropping
+      // it would let our retention policy silently decide what the peer can
+      // still see -- one cleanup, one disclosure change. The map costs ~100
+      // bytes; the alternative costs a rule.
+      if (
+        box.messages.length === 0 &&
+        (box.reminder?.state ?? 'none') === 'none' &&
+        (box.peers === undefined || Object.keys(box.peers).length === 0)
+      ) {
+        this.boxes.delete(box.sessionId);
+        this.counters.reclaimed += 1;
+        this.note('box reclaimed: no rows, no peers, no reminder', { session: box.sessionId });
+        this.save();
+        continue;
       }
       const pending = this.pending(box);
       if (pending.length === 0) continue;
