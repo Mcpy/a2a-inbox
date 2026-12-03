@@ -45,7 +45,7 @@ class StubPort:
 
     async def _chat_id_for(self, session_id: str) -> str | None:
         """会话存在与否。"""
-        return "chat-1" if session_id in self.sessions else None
+        return ("chat-" + session_id) if session_id in self.sessions else None
 
     async def _resolve_chat(self, session_id: str) -> None:
         """新建会话。"""
@@ -56,7 +56,7 @@ class StubChat:
     """替身会话。"""
 
     def __init__(self, session_id: str, name: str = "Chat", channel: str = "console") -> None:
-        self.id = "chat-1"
+        self.id = "chat-" + session_id  # 按 session_id 区分（get_chat 按 id 找）
         self.session_id = session_id
         self.channel = channel
         self.name = name
@@ -354,6 +354,86 @@ class TestSessionsMethods(SidecarTestBase):
         """未知 session -> -32040。"""
         response = self._rpc("sessions/get", {"sessionId": "nope"})
         self.assertEqual(response.json()["error"]["code"], -32040)
+
+
+class TestArchivedSession(SidecarTestBase):
+    """归档会话契约（协议 §9.4/§9.5，-32048）：可见、可辨、不可投。
+
+    背景（2026-12-03 dsh 质询"披露面 3 条只见 1 条"）：archived 过滤让
+    披露面被本端整理动作静默缩小——违反"内部动作不得改变对端可见集"。
+    契约定稿：list/get 照常列出带 archived:true；投递拒 -32048（不复用
+    -32040，对归档会话说"没有这个会话"是假话）且不落盒。
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.archived_chat = StubChat("sess-archived", "归档测试")
+        self.archived_chat.archived_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        self.live_chat = StubChat("sess-live", "活着")
+        self.service.workspace = StubWorkspace([self.archived_chat, self.live_chat])
+        self.service.port.sessions = {"sess-archived": "idle", "sess-live": "idle"}
+        # 披露面：sess-archived 也与 peer 有过来往（历史上投过）。
+        # 走真实出站记录路径（record_out 同时写披露面 _disclosure）。
+        self.service.inbox.record_out(
+            "sess-archived", PEER_NAME, "m-out-arch",
+            "历史往来正文", topic="归档测试")
+        self.service.inbox.record_out(
+            "sess-live", PEER_NAME, "m-out-live",
+            "往来正文", topic="活着")
+
+    def test_list_includes_archived_with_flag(self) -> None:
+        """归档会话出现在列表，带 archived:true；未归档不带该键（省略式）。"""
+        # 让披露面认识这两个会话（真实落一条消息最接近实际链路）。
+        self._rpc("SendMessage", {"message": self._message(
+            message_id="m-live", context_id="sess-live")})
+        result = self._rpc("sessions/list", {}).json()["result"]
+        rows = {r["sessionId"]: r for r in result["sessions"]}
+        self.assertIn("sess-archived", rows)
+        self.assertEqual(rows["sess-archived"].get("archived"), True)
+        self.assertIn("sess-live", rows)
+        self.assertNotIn("archived", rows["sess-live"])
+        self.assertEqual(result["total"], 2)  # total 含归档
+
+    def test_sessions_get_returns_archived_flag(self) -> None:
+        """sessions/get 对归档会话正常返回（可见即存在），带 archived:true。"""
+        result = self._rpc(
+            "sessions/get", {"sessionId": "sess-archived"}).json()["result"]
+        self.assertEqual(result["archived"], True)
+        # 未归档会话无该键。
+        self._rpc("SendMessage", {"message": self._message(
+            message_id="m-live", context_id="sess-live")})
+        result = self._rpc("sessions/get", {"sessionId": "sess-live"}).json()["result"]
+        self.assertNotIn("archived", result)
+
+    def test_send_message_to_archived_returns_32048(self) -> None:
+        """投递归档会话 -> -32048 SESSION_ARCHIVED（不是 -32040）。"""
+        response = self._rpc("SendMessage", {"message": self._message(
+            message_id="m-arch", context_id="sess-archived")})
+        error = response.json()["error"]
+        self.assertEqual(error["code"], -32048)
+        self.assertIn("archived", error["message"])
+
+    def test_archived_reject_does_not_create_box(self) -> None:
+        """拒绝发生在 receive 之前：归档会话不新增**入站**消息状态。"""
+        self._rpc("SendMessage", {"message": self._message(
+            message_id="m-arch", context_id="sess-archived")})
+        box = self.service.inbox._boxes.get("sess-archived")
+        inbound = [m for m in (box.messages if box else [])
+                   if m.direction == "in"]
+        self.assertEqual(
+            inbound, [],
+            "拒绝必须不落盒：归档会话不应新增任何入站消息状态"
+            "（setUp 的 record_out 会建出站镜像盒，那不是投递产物）",
+        )
+
+    def test_archived_session_listed_before_reject(self) -> None:
+        """归档会话先在列表可见，再投递被拒——完整契约流。"""
+        result = self._rpc("sessions/list", {}).json()["result"]
+        ids = [r["sessionId"] for r in result["sessions"]]
+        self.assertIn("sess-archived", ids)  # 对端能看到它
+        error = self._rpc("SendMessage", {"message": self._message(
+            message_id="m-arch", context_id="sess-archived")}).json()["error"]
+        self.assertEqual(error["code"], -32048)  # 但投不进去，且原因明确
 
 
 class TestUnknownMethod(SidecarTestBase):

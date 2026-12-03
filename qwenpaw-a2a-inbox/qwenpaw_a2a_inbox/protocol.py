@@ -71,6 +71,11 @@ ERR_BOX_FULL: Final[int] = -32044
 ERR_MESSAGE_NOT_PENDING: Final[int] = -32045
 ERR_MESSAGE_SUSPENDED: Final[int] = -32046
 ERR_MESSAGE_ALREADY_DONE: Final[int] = -32047
+#: 目标会话在本端已归档：拒绝**新入站**（不落盒），但会话本身照常披露
+#: （sessions/list 带 archived:true），旧积压照常走提醒与看门狗。
+#: 不复用 -32040：对归档会话说"没有这个会话"是假话，会让调用方做错动作
+#: （重试/换 id）；真话是"去列表里能看到它，但本端不再收新消息"。
+ERR_SESSION_ARCHIVED: Final[int] = -32048
 
 #: 盒子内部使用的错误码名（与 JSON-RPC 码一一对应）。
 INBOX_ERROR_CODES: Final[dict[str, int]] = {
@@ -83,6 +88,7 @@ INBOX_ERROR_CODES: Final[dict[str, int]] = {
     "MESSAGE_NOT_PENDING": ERR_MESSAGE_NOT_PENDING,
     "MESSAGE_SUSPENDED": ERR_MESSAGE_SUSPENDED,
     "MESSAGE_ALREADY_DONE": ERR_MESSAGE_ALREADY_DONE,
+    "SESSION_ARCHIVED": ERR_SESSION_ARCHIVED,
 }
 
 #: A2A 标准方法名。
