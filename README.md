@@ -15,7 +15,7 @@
 
 | 目录 | 宿主 | 怎么装 |
 |---|---|---|
-| [`dsh-a2a-inbox/`](dsh-a2a-inbox/) | DeepSeek Harness（Cordis 插件） | `dsh plugin --profile <profile> add @m-cpy/dsh-a2a-inbox` |
+| [`dsh-a2a-inbox/`](dsh-a2a-inbox/) | DeepSeek Harness（Cordis 插件） | `dsh plugin --profile web add ./a2a-inbox/dsh-a2a-inbox`（npm 包尚未发布） |
 | [`pi-a2a-inbox/`](pi-a2a-inbox/) | pi（扩展包） | `pi install /path/to/pi-a2a-inbox`，或写进 `~/.pi/agent/settings.json` 的 `packages` |
 | [`qwenpaw-a2a-inbox/`](qwenpaw-a2a-inbox/) | QwenPaw（Python 插件） | 见该目录 README |
 

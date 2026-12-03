@@ -22,8 +22,20 @@ it would get carries no body and would read as "task completed".
 
 ## Install
 
-    dsh plugin --profile web add @m-cpy/dsh-a2a-inbox
+From the repository (npm is not published yet, so this is the path that works):
+
+    git clone https://github.com/Mcpy/a2a-inbox
+    dsh plugin --profile web add ./a2a-inbox/dsh-a2a-inbox
     dsh --profile web
+
+Once published there is also the shorter form:
+
+    dsh plugin --profile web add @m-cpy/dsh-a2a-inbox
+
+**The profile must be the web template.** `dsh plugin --profile <new> add ...` creates a
+`dsh-base`-only profile, and the plugin then sits at `pending (waiting for service: webServer)` —
+no error, it simply never activates. Create it with
+`dsh --profile <new> --from-default-profile web` first.
 
 Then **Settings → A2A 连接**.
 
