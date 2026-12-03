@@ -799,6 +799,7 @@ def make_a2a_reply(host: Any, icon: str) -> Any:
             payload = {
                 "ok": False,
                 "state": outcome.state,
+                "peer": plan.peer,
                 "attempt": outcome.reply_fails,
                 "remainingTries": outcome.remaining_tries,
                 "error": exc.message,
@@ -816,6 +817,7 @@ def make_a2a_reply(host: Any, icon: str) -> Any:
         payload = {
             "ok": True,
             "state": outcome.state,
+            "peer": plan.peer,
             "attempt": outcome.reply_fails,
             "remainingTries": 0,
         }

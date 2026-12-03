@@ -16,7 +16,7 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 
-from qwenpaw_a2a_inbox.inbox import Inbox, InboxOptions
+from qwenpaw_a2a_inbox.inbox import Inbox, InboxOptions, InboundMessage, Reminder, SessionBox
 from qwenpaw_a2a_inbox.port import QwenPawPort, Supervisor
 
 
@@ -124,6 +124,79 @@ class WorkspaceReResolveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws1.chat_manager.lookups, 1)  # 不再碰旧 manager
 
 
+class StaleQueuedReminderTest(unittest.IsolatedAsyncioTestCase):
+    """pump 投递前复核：快照过期不作废就会变成「滞后通知」。
+
+    背景（2026-12-03 哥哥报，两起实测）：消息在轮中落盒 → 排队快照
+    「1 条待处理」→ 同一轮内 fetch+reply 处理完 → 轮末 pump 照发快照
+    → 起了一轮废话推理，盒子却是空的。
+    """
+
+    def setUp(self) -> None:
+        self.inbox = make_inbox()
+        self.ws = FakeWorkspace(console=FakeConsole())
+        self.port = QwenPawPort(self.ws, agent_id="a1")
+        self.wakes: list[str] = []
+
+        async def spy_wake(session_id, text):
+            self.wakes.append(text)
+            return "delivered"
+
+        self.port.wake = spy_wake  # type: ignore[assignment]
+        self.sup = Supervisor(self.ws, self.inbox, self.port)
+
+    def tearDown(self) -> None:
+        self.inbox._tmp.cleanup()
+
+    async def test_pump_drops_stale_reminder_when_box_empty(self):
+        """盒子已空 → 排队快照作废，不起轮、复位 reminder。"""
+        # 造过期快照：入队一条「1 条待处理」，但盒子从未有过/已清空 pending
+        self.port.wake_queue.push("sess-1", "[a2a] 消息盒：1 条待处理 → a2a_inbox_fetch")
+        # 盒子存在但消息已 done（无 pending）——直接塞盒子内部状态最省事
+        box = self.inbox._boxes.get("sess-1")
+        if box is None:
+            from qwenpaw_a2a_inbox.inbox import SessionBox
+            self.inbox._boxes["sess-1"] = SessionBox(session_id="sess-1")
+        # reminder 还挂着 queued（轮中排队留下的）
+        from qwenpaw_a2a_inbox.inbox import Reminder
+        self.inbox._boxes["sess-1"].reminder = Reminder(
+            state="queued", count=1, queued_at="2026-12-03T12:00:00+00:00")
+        self.inbox._save()
+
+        await self.sup._pump_wake_queue()
+
+        self.assertEqual(self.wakes, [])                 # 不投递
+        self.assertEqual(len(self.port.wake_queue), 0)   # 快照出队
+        self.assertEqual(                                 # reminder 复位
+            self.inbox._boxes["sess-1"].reminder.state, "none")
+        # 再来一条入站不会被「只更新计数」死分支吞掉（state 已 none）
+
+    async def test_pump_rerenders_fresh_count_not_snapshot(self):
+        """盒子仍有 pending → 用此刻计数重渲染，不用快照的过期数字。"""
+        msg = InboundMessage(
+            peer="dsh", local_session_id="sess-1", message_id="m-1",
+            from_session_id="sess-remote", topic="联调", body="正文",
+            must_reply=False,
+        )
+        async def running(session_id):
+            return "running"
+        self.port.status = running  # type: ignore[assignment]
+        await self.inbox.receive(msg, self.port)   # 真实落盒 1 条 pending
+        # 过期快照说 99 条（入队时的旧计数）
+        self.port.wake_queue.push("sess-1", "[a2a] 消息盒：99 条待处理 → a2a_inbox_fetch")
+
+        async def idle(session_id):
+            return "idle"  # 投递时会话已空闲
+        self.port.status = idle  # type: ignore[assignment]
+
+        await self.sup._pump_wake_queue()
+
+        self.assertEqual(len(self.wakes), 1)
+        self.assertIn("1 条待处理", self.wakes[0])       # 新鲜计数
+        self.assertNotIn("99", self.wakes[0])            # 不是快照
+        self.assertEqual(len(self.port.wake_queue), 0)   # 投递后出队
+
+
 class WakeFailureFallbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_wake_failure_pushes_to_retry_queue(self):
         """wake 失败必须进补发队列 —— 一次失败 ≠ 永远沉默。"""
@@ -137,8 +210,20 @@ class WakeFailureFallbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_pump_backs_off_after_failure(self):
         """pump 对 failed 会话 60s 退避：不刷 traceback，但保留重试。"""
         inbox = make_inbox()
+        # 投递前复核需要盒子真有 pending（否则快照会被当过期丢弃 —— 那是
+        # StaleQueuedReminderTest 的职责）；这里只测退避。
+        from qwenpaw_a2a_inbox.inbox import InboundMessage
         ws = FakeWorkspace(console=FakeConsole())
         port = QwenPawPort(ws, agent_id="a1")
+        state = {"status": "running"}  # receive 时轮中（提醒排队），pump 时已空闲
+        async def switchable(session_id):
+            return state["status"]
+        port.status = switchable  # type: ignore[assignment]
+        await inbox.receive(InboundMessage(
+            peer="dsh", local_session_id="sess-1", message_id="m-1",
+            from_session_id="sess-remote", topic="t", body="b",
+            must_reply=False), port)
+        state["status"] = "idle"
         port.wake_queue.push("sess-1", "提醒")
         calls = {"n": 0}
         async def failing_wake(session_id, text):

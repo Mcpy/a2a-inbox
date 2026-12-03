@@ -1967,6 +1967,35 @@ class Inbox:
             rejected=rejected,
         )
 
+    def pending_messages(self, session_id: str) -> list[MailMessage]:
+        """当前 pending 的入站消息（按 seq 有序）。
+
+        供唤醒补发（pump）在**投递前**复核用：排队中的提醒文本是入队
+        时刻的快照，等真正投递时计数可能已经变了 —— 补发方必须以此刻
+        的盒子为准，而不是快照（2026-12-03 哥哥报的滞后通知根因）。
+        """
+        box = self._boxes.get(session_id)
+        if box is None:
+            return []
+        return self._pending(box)
+
+    def reset_reminder(self, session_id: str, reason: str = "") -> None:
+        """复位提醒账目（盒子已空时，过期排队提醒作废）。
+
+        只清 reminder 标记，不动 batch_wakes 之外的历史计数 —— 防烧
+        token 的预算跨批复用。不清的话，下一条入站会走 receive 的
+        「只更新计数」死分支，永远不唤醒（与装配时清账同一族 bug）。
+        """
+        box = self._boxes.get(session_id)
+        if box is None or box.reminder.state == "none":
+            return
+        logger.info(
+            "[a2a] stale reminder reset | state=%s count=%d | session=%s | %s",
+            box.reminder.state, box.reminder.count, session_id, reason or "-",
+        )
+        box.reminder = Reminder()
+        self._save()
+
     def list(
         self,
         session_id: str,

@@ -32,7 +32,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from .inbox import Inbox
+from .inbox import Inbox, render_nudge
 from .current import current_instance
 from .protocol import SELF_PROBE_TOKEN
 
@@ -675,16 +675,37 @@ class Supervisor:
         """给排队中的会话补发提醒（会话空闲时）。
 
         唤醒失败的会话按 60s 退避重试（见 ``_wake_retry_after``）。
+
+        投递前**必须复核盒子**（2026-12-03 哥哥报的滞后通知根因）：队列
+        里的文本是入队时刻的快照 —— 入队后消息可能已被本轮取走处理完
+        （快照说 1 条待处理，实际盒子已空）。照发快照会起一轮废话推理。
+        规则：空盒 → 作废排队提醒并复位 reminder；有 pending → 用此刻
+        的 pending 重新渲染（计数以投递时为准，不用快照）。
         """
         now = time.monotonic()
         for session_id in list(self._port.wake_queue.sessions()):
             if self._wake_retry_after.get(session_id, 0.0) > now:
                 continue
+            pending = self._inbox.pending_messages(session_id)
+            if not pending:
+                # 快照已过期：消息在本轮里就被处理完了。作废排队提醒，
+                # 并复位 reminder —— 不然下一条入站会走「只更新计数」
+                # 的死分支，永远不唤醒。
+                self._port.wake_queue.take(session_id)
+                self._wake_retry_after.pop(session_id, None)
+                self._inbox.reset_reminder(
+                    session_id, reason="queued reminder stale (box empty)")
+                logger.info(
+                    "[a2a] stale queued reminder dropped | session=%s | "
+                    "盒子已空，快照作废（消息已在本轮处理）",
+                    session_id,
+                )
+                continue
             if await self._port.status(session_id) != "idle":
                 continue
-            text = self._port.wake_queue.peek(session_id)
-            if text is None:
-                continue
+            # 有 pending 也不用快照文本：计数可能已变（又来一条 / 取走一条），
+            # 以投递时刻的 pending 重新渲染。
+            text = render_nudge(pending, self._inbox.options.language)
             outcome = await self._port.wake(session_id, text)
             if outcome == "delivered":
                 self._port.wake_queue.take(session_id)
