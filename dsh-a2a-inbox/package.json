@@ -102,6 +102,7 @@
     "bundle": "tsdown && node scripts/build-client.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --import tsx --test \"test/**/*.test.ts\" && node test/client-bundle-smoke.mjs",
-    "shots": "node scripts/capture-shots.mjs"
+    "shots": "node scripts/capture-shots.mjs",
+    "prepublishOnly": "node ../ops/preflight.mjs"
   }
 }

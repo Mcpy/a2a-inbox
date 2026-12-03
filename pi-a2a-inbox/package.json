@@ -20,13 +20,21 @@
     "typecheck": "bash scripts/typecheck.sh",
     "test": "bash scripts/run-v3-tests.sh"
   },
-  "author": "Victor Software House",
+  "author": "Mcpy",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mcpy/a2a-inbox.git",
+    "directory": "pi-a2a-inbox"
+  },
+  "homepage": "https://github.com/Mcpy/a2a-inbox/tree/main/pi-a2a-inbox#readme",
+  "bugs": "https://github.com/Mcpy/a2a-inbox/issues",
   "files": [
     "extensions",
     "skills",
     "config.example.json",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "publishConfig": {
     "access": "public"
@@ -39,5 +47,9 @@
       "./skills"
     ]
   },
-  "dependencies": {}
+  "dependencies": {},
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
 }
