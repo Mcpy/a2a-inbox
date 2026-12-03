@@ -397,6 +397,12 @@ export class Inbox {
     for (const sid of Object.keys(this.nudges)) {
       if (!this.messages.some(m => this.boxOwner(m) === sid)) { delete this.nudges[sid]; changed = true; }
     }
+    // 空盒回收（DSH dda93a5 同构，适配 pi 结构）：participation[peer] 为空 {}（无任何参与会话）→删该 peer 键。
+    // 核心约束「参与事实非空就不删」：participation[peer][session] 条目是 sessions/list 的披露面载体（PROTOCOL §9.5.2 解耦），
+    // 消息裁剪光也绝不回收——删了等于让「留多少历史」静默决定「对端还能看到哪些会话」。pi 只回收两边都空的残渣（空 peer 键 / 无消息的 nudge）。
+    for (const peer of Object.keys(this.participation)) {
+      if (Object.keys(this.participation[peer] ?? {}).length === 0) { delete this.participation[peer]; changed = true; }
+    }
     if (changed) this.save();
   }
 
