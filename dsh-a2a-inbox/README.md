@@ -96,4 +96,4 @@ DeepSeek Harness（DSH）的 A2A 插件：把本机做成一个 **A2A v1.0** 对
 
 ## 许可
 
-MIT
+Apache-2.0（上游 MIT 版权声明保留在 `NOTICE` 中）

@@ -102,4 +102,4 @@ In `../docs/`, next to this repository in the same release root:
 
 ## License
 
-MIT
+Apache-2.0 (the upstream MIT notices are retained in `NOTICE`)

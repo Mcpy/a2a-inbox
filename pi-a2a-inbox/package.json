@@ -15,7 +15,7 @@
     "inbox"
   ],
   "type": "module",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "scripts": {
     "typecheck": "bash scripts/typecheck.sh",
     "test": "bash scripts/run-v3-tests.sh"
@@ -34,7 +34,8 @@
     "config.example.json",
     "LICENSE",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "NOTICE"
   ],
   "publishConfig": {
     "access": "public"
