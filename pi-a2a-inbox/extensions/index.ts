@@ -1,5 +1,5 @@
 /**
- * @mcpy/pi-a2a-inbox 0.4.0 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
+ * @m-cpy/pi-a2a-inbox 0.5.0 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
  * 信封层 envelope.ts（A2A 标准）+ 语义层 inbox.ts（消息盒子四态）+ 本文件（pi 适配）。
  * 回复是 agent 主动调用 a2a_reply 的动作；Task 只是投递回执。
  *

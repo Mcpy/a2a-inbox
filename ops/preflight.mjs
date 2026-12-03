@@ -96,6 +96,36 @@ if (!existsSync(secretsFile)) {
   hits === '' ? pass(`no secret from .preflight-secrets (${needles.length} patterns)`) : fail('a secret from .preflight-secrets is in the committed content', hits);
 }
 
+// 5. package name ↔ how it is mounted
+// A bundle's `name` in cordis.patch.yml is the mount point; a mismatch does not
+// error, the plugin simply never loads. Same class for pi: a manifest pointing
+// at a directory that is not there loads nothing.
+const subs = readdirSync(ROOT).filter((d) => {
+  try {
+    return statSync(join(ROOT, d)).isDirectory() && existsSync(join(ROOT, d, 'package.json'));
+  } catch {
+    return false;
+  }
+});
+for (const dir of subs) {
+  const pkg = JSON.parse(readFileSync(join(ROOT, dir, 'package.json'), 'utf8'));
+  const patch = join(ROOT, dir, 'cordis.patch.yml');
+  if (existsSync(patch)) {
+    const m = /^\s*-?\s*name:\s*['"]?([^'"\n]+?)['"]?\s*$/m.exec(readFileSync(patch, 'utf8'));
+    const declared = m?.[1];
+    declared === pkg.name
+      ? pass(`${dir}: bundle mount name matches package name`)
+      : fail(`${dir}: cordis.patch.yml name ≠ package.json name (the plugin will not mount)`, `yaml: ${declared ?? '(none)'}\npackage.json: ${pkg.name}`);
+  }
+  for (const key of ['extensions', 'skills']) {
+    for (const rel of pkg.pi?.[key] ?? []) {
+      existsSync(join(ROOT, dir, rel))
+        ? pass(`${dir}: pi ${key} path exists (${rel})`)
+        : fail(`${dir}: pi ${key} path missing — the extension loads nothing`, rel);
+    }
+  }
+}
+
 // summary (informational)
 const files = git('ls-files').trim().split('\n').filter(Boolean);
 const top = new Map();

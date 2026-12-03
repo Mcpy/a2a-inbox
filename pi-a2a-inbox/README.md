@@ -2,7 +2,7 @@
 
 > Agent-to-agent (A2A) peer collaboration for pi — **static URL peers, per-peer Bearer identity, inbox semantics**. Built on the standard [A2A v1.0](https://a2aproject.github.io/A2A/) envelope plus a private inbox extension. No mDNS, no shared-trust secret, no outbox.
 
-`@mcpy/pi-a2a-inbox` lets pi talk to named peers (e.g. `reviewer`, `backend`). Messages are organized **per peer session**; inbound always lands in the inbox as `pending`, and replying is an explicit action.
+`@m-cpy/pi-a2a-inbox` lets pi talk to named peers (e.g. `reviewer`, `backend`). Messages are organized **per peer session**; inbound always lands in the inbox as `pending`, and replying is an explicit action.
 
 ## What It Does
 
