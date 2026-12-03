@@ -1423,6 +1423,143 @@ class TestRestartInvalidatesDeliveredReminder(InboxTestBase):
         self.assertGreaterEqual(len(port2.wakes), 1)
 
 
+class TestOrphanReclaim(InboxTestBase):
+    """孤儿回收（协议 §9.5.3）：会话在宿主持久化列表里没了才删盒子+披露条目。
+
+    dsh 2026-12-03 自查清单逐条落断言：
+    - 归档会话永远不进回收（行还在 → 存在）；反面：真删除才进
+    - 有 pending 或 suspended 的盒子永不删
+    - 查询失败不删，且失败那次不推进计时（恢复后仍需重新计满宽限期）
+    - 会话回来后清 orphanSince，再缺席重新计时、不累计
+    - 回收后披露面键 ⊆ 盒子键仍成立
+    - reclaimedOrphan 与 reclaimed / purged / trimmed 各自独立
+    """
+
+    GRACE = 14 * 24 * 3600  # 我方宽限期 14 天（秒）
+
+    def _seed(self, session_id: str = "sess-local", message_id: str = "m-1") -> None:
+        """建一个带披露条目的空盒（出站镜像写披露面，零入站）。"""
+        self.inbox.record_out(session_id, "peer-b", message_id, "正文", topic="t")
+
+    def test_archived_session_is_never_reclaimed(self) -> None:
+        """归档会话（行还在表里）永不回收 —— 归档 ≠ 删除。"""
+        self._seed()
+        # 判定源：按 session_id 命中与否；归档会话命中（True）。
+        out = self.inbox.reclaim_orphans(lambda sid: True, now=self.now)
+        self.assertEqual(out["reclaimed"], 0)
+        # 即使过了 100 天也不回收（exists 仍 True）。
+        far = _t(self.now, 100 * 24 * 3600)
+        out = self.inbox.reclaim_orphans(lambda sid: True, now=far)
+        self.assertEqual(out["reclaimed"], 0)
+        self.assertIn("sess-local", self.inbox.sessions())
+        self.assertEqual(self.inbox._boxes["sess-local"].orphan_since, None)
+
+    def test_real_deletion_is_reclaimed_after_grace(self) -> None:
+        """真删除（表里没这一行）+ 超宽限期 + 无未读 → 盒子与披露条目一起删。"""
+        self._seed()
+        # 首次发现缺席：只标记，不删。
+        out = self.inbox.reclaim_orphans(lambda sid: False, now=self.now)
+        self.assertEqual(out["marked"], 1)
+        self.assertEqual(out["reclaimed"], 0)
+        self.assertIsNotNone(self.inbox._boxes["sess-local"].orphan_since)
+        # 宽限期内不删。
+        mid = _t(self.now, self.GRACE - 60)
+        out = self.inbox.reclaim_orphans(lambda sid: False, now=mid)
+        self.assertEqual(out["reclaimed"], 0)
+        # 过宽限期：回收。
+        late = _t(self.now, self.GRACE + 60)
+        out = self.inbox.reclaim_orphans(lambda sid: False, now=late)
+        self.assertEqual(out["reclaimed"], 1)
+        self.assertNotIn("sess-local", self.inbox.sessions())
+
+    def test_unread_box_is_never_reclaimed(self) -> None:
+        """有 pending 或 suspended 的盒子永不删（"这条信来过"的证据）。"""
+        port = FakePort()
+        self._seed(message_id="out-1")
+        # 放一条真 pending（异步落盒）。
+        import asyncio
+        asyncio.get_event_loop().run_until_complete(
+            self.inbox.receive(_inbound(message_id="in-1"), port, self.now))
+        # 缺席 + 过宽限期
+        late = _t(self.now, self.GRACE + 60)
+        out = self.inbox.reclaim_orphans(lambda sid: False, now=late)
+        self.assertEqual(out["reclaimed"], 0, "有 pending 的盒子不得回收")
+        self.assertIn("sess-local", self.inbox.sessions())
+
+    def test_query_failure_neither_deletes_nor_advances_timer(self) -> None:
+        """查不到（None）→ 什么都不做，不推进计时；恢复后仍需重新计满。"""
+        self._seed()
+        # 确证缺席一次：标记。
+        self.inbox.reclaim_orphans(lambda sid: False, now=self.now)
+        self.assertIsNotNone(self.inbox._boxes["sess-local"].orphan_since)
+        # 查询失败多次（跨过宽限期）：**不删、不清、不推进**。
+        late = _t(self.now, self.GRACE + 3600)
+        for _ in range(3):
+            out = self.inbox.reclaim_orphans(lambda sid: None, now=late)
+            self.assertEqual(out["reclaimed"], 0)
+            self.assertEqual(out["marked"], 0)
+            self.assertEqual(out["cleared"], 0)
+        self.assertIn("sess-local", self.inbox.sessions())
+        # 失败期间 orphan_since 未被改写（计时停在首次发现时刻）。
+        self.assertEqual(
+            self.inbox._boxes["sess-local"].orphan_since,
+            self.now.isoformat(),
+        )
+
+    def test_session_return_clears_marker_and_restarts_timer(self) -> None:
+        """会话回来 → 清 orphanSince；再缺席重新计时、不累计。"""
+        self._seed()
+        self.inbox.reclaim_orphans(lambda sid: False, now=self.now)
+        self.assertIsNotNone(self.inbox._boxes["sess-local"].orphan_since)
+        # 会话回来（exists True）→ 清标记。
+        out = self.inbox.reclaim_orphans(lambda sid: True, now=_t(self.now, 3600))
+        self.assertEqual(out["cleared"], 1)
+        self.assertEqual(self.inbox._boxes["sess-local"].orphan_since, None)
+        # 再缺席：重新标记（从此刻起算），不是沿用旧时刻。
+        back = _t(self.now, 2 * 3600)
+        self.inbox.reclaim_orphans(lambda sid: False, now=back)
+        self.assertEqual(
+            self.inbox._boxes["sess-local"].orphan_since, back.isoformat())
+        # 旧时刻 + 宽限期 < 现在，但新标记未满 → 不删（不累计）。
+        out = self.inbox.reclaim_orphans(
+            lambda sid: False, now=_t(self.now, self.GRACE + 60))
+        self.assertEqual(out["reclaimed"], 0)
+
+    def test_disclosure_keys_stay_subset_of_box_keys_after_reclaim(self) -> None:
+        """回收后不变量「披露面键 ⊆ 盒子键」仍成立（删盒子必删披露条目）。"""
+        self._seed("sess-local", "out-1")
+        self._seed("sess-other", "out-2")
+        # 只回收 sess-local（sess-other 仍在表里）。
+        late = _t(self.now, self.GRACE + 60)
+        self.inbox.reclaim_orphans(lambda sid: False, now=self.now)
+        self.inbox.reclaim_orphans(
+            lambda sid: sid != "sess-local", now=late)
+        boxes = set(self.inbox._boxes.keys())
+        for peer, rows in self.inbox._disclosure.items():
+            dangling = set(rows.keys()) - boxes
+            self.assertEqual(
+                dangling, set(),
+                f"peer={peer} 的披露键 {dangling} 指向不存在的盒子")
+        # 反面确认：sess-local 的披露条目确实被删了（不是"盒子删了键留着"）。
+        self.assertNotIn("sess-local", self.inbox._disclosure.get("peer-b", {}))
+        self.assertIn("sess-other", self.inbox._disclosure.get("peer-b", {}))
+
+    def test_reclaimed_orphan_counter_is_independent(self) -> None:
+        """reclaimedOrphan 与 reclaimed / purged / trimmed 各自独立。"""
+        self._seed()
+        self.inbox.reclaim_orphans(lambda sid: False, now=self.now)
+        self.inbox.reclaim_orphans(
+            lambda sid: False, now=_t(self.now, self.GRACE + 60))
+        # 账本 counters 里只有 reclaimedOrphan 这条新键（counters 是子字典）。
+        ledger = self.inbox._inbound.get("peer-b") or {}
+        counters = ledger.get("counters") or {}
+        self.assertIn("reclaimedOrphan", counters)
+        self.assertEqual(int(counters.get("reclaimedOrphan") or 0), 1)
+        # 不污染既有计数键（这些在本测试里根本没被触发过）。
+        for key in ("purged", "trimmed", "reclaimed"):
+            self.assertEqual(int(counters.get(key) or 0), 0)
+
+
 class TestRetentionSweep(InboxTestBase):
     """两级淘汰：pending 久没人取 → 挂起 expired（可逆）；挂起久了 → 删（不可逆）。
 
