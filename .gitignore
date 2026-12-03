@@ -80,3 +80,4 @@ Thumbs.db
 
 # 本地密钥/模式清单：文件内容就是"不许出现的字符串"，所以它本身不能进仓库
 .preflight-secrets
+ops-internal/
