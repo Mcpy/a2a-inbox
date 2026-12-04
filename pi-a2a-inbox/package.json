@@ -1,6 +1,6 @@
 {
   "name": "@m-cpy/pi-a2a-inbox",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "A2A peer collaboration for pi — standard A2A v1.0 envelope + inbox extension, static URL peers, per-peer Bearer identity, session continuation",
   "keywords": [
     "pi-package",
