@@ -18,7 +18,9 @@
   "license": "Apache-2.0",
   "scripts": {
     "typecheck": "bash scripts/typecheck.sh",
-    "test": "bash scripts/run-v3-tests.sh"
+    "test": "bash scripts/run-v3-tests.sh",
+    "publish-check": "bash scripts/publish-check.sh",
+    "prepublishOnly": "bash scripts/publish-check.sh"
   },
   "author": "Mcpy",
   "repository": {
