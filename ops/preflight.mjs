@@ -31,7 +31,10 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = new URL('..', import.meta.url).pathname;
-const git = (...args) => execFileSync('git', ['-C', ROOT, ...args], { encoding: 'utf8' });
+// `--no-optional-locks` 是 **git 的全局选项**（不是 `status` 的子选项）：普通的 `git status`
+// 会刷新 index 缓存——那是写。preflight 恰好在提交之后跑，正是另一个 git 进程可能持锁的时刻；
+// 在网络挂载上，半截的 `.git/index.lock` 就是这么留下的。preflight 只读，所以统一带上它。
+const git = (...args) => execFileSync('git', ['--no-optional-locks', '-C', ROOT, ...args], { encoding: 'utf8' });
 
 let failed = 0;
 const pass = (msg) => console.log(`PASS  ${msg}`);
