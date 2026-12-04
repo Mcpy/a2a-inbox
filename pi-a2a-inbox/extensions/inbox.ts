@@ -76,7 +76,7 @@ export interface InboxDeps {
   sessionExists(sessionId: string): Promise<boolean>;
   createSession(): Promise<string>;
   wake(sessionId: string, text: string): Promise<boolean>;       // 唤醒+提醒；返回宿主是否接受（诚实送达，#15）
-  light(sessionId: string, text: string): Promise<boolean>;   // 不唤醒注入；投不进返回 false
+  light(sessionId: string, text: string): Promise<boolean>;   // 轮间 steer 注入（当前轮内 drain，不另起轮）；投不进返回 false
   log(...a: unknown[]): void;
 }
 
@@ -251,20 +251,23 @@ export class Inbox {
     });
   }
 
-  /** 投递提醒：idle 唤醒 / running 轻提醒；合并去重（§5/§6）。 */
+  /** 投递提醒：idle 唤醒（followUp 起新一轮）/ running 轮间 steer 轻提醒；合并去重（§5/§6）。 */
   private async deliverNudge(target: string, peer: string, topic: string, N: number): Promise<"nudge-wake" | "nudge"> {
     const ns = this.nudge(target);
     const mustCount = this.pendingOf(target).filter(m => m.mustReply).length;
-    const text = `[a2a] 来自 ${peer} 的消息 · 主题：${topic}${mustCount ? "（需回复）" : ""}\n消息盒：${N} 条待处理${mustCount ? `（${mustCount} 条需回复）` : ""} → a2a_inbox_fetch`;
-    if (ns.queued) { ns.text = text; return this.deps.isBusy(target) ? "nudge" : "nudge-wake"; } // 合并：更新计数不重复入队
     const busy = this.deps.isBusy(target);
+    // 起新一轮唤醒（idle/降级 followUp）提醒不变（用户定 r50）：带发送方/主题/计数 + fetch
+    const wakeText = `[a2a] 来自 ${peer} 的消息 · 主题：${topic}${mustCount ? "（需回复）" : ""}\n消息盒：${N} 条待处理${mustCount ? `（${mustCount} 条需回复）` : ""} → a2a_inbox_fetch`;
+    // 轮间 steer 轻提醒（B 通用触发，r50）：不写死 peer/计数 → 排队窗口盒子变化永不 stale；指 list 让 agent 看实时全貌自主排序（必回优先）
+    const steerText = `[a2a] 消息盒有新消息 → a2a_inbox_list 查看后取件处理`;
+    if (ns.queued) { ns.text = busy ? steerText : wakeText; return busy ? "nudge" : "nudge-wake"; } // 合并：更新内部记录不重复入队（已入队文本是快照，B 通用文本无 stale）
     if (busy) {
-      const ok = await this.deps.light(target, text);
-      if (ok) { this.markQueued(ns, this.deps.now()); ns.injectedAt = this.deps.now(); ns.text = text; this.counters.wakeQueued++; return "nudge"; }
-      // 轻提醒投不进（未加载）→ 降级唤醒
+      const ok = await this.deps.light(target, steerText); // 轮间 steer 注入（当前轮内 drain，不跨轮）
+      if (ok) { this.markQueued(ns, this.deps.now()); ns.injectedAt = this.deps.now(); ns.text = steerText; this.counters.wakeQueued++; return "nudge"; }
+      // 轮间提醒投不进（未加载）→ 降级唤醒
     }
-    const ok = await this.deps.wake(target, text);
-    this.markQueued(ns, this.deps.now()); ns.text = text;
+    const ok = await this.deps.wake(target, wakeText);
+    this.markQueued(ns, this.deps.now()); ns.text = wakeText;
     if (ok) { ns.injectedAt = this.deps.now(); ns.lastWakeAt = this.deps.now(); this.counters.lastWakeOk = this.deps.now(); }
     else { const past = this.deps.now() - Math.max(WATCHDOG_MS, WAKE_COOLDOWN_MS); ns.injectedAt = past; ns.lastActivity = past; ns.lastWakeAt = past; this.counters.wakeFail++; } // 拒收→回拨计时，看门狗尽快升级
     return "nudge-wake";

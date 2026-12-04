@@ -24,5 +24,20 @@ ln -sfn "$PI/node_modules/@types/node"                   node_modules/@types/nod
 echo "✓ 已链接 pi 类型: $PI"
 
 # 3) 类型检查（仅检查 extensions/ + scripts/，noEmit）
-npx tsc -p tsconfig.check.json
+# 定位真 tsc：本地 node_modules → require.resolve → pi 宿主。
+# 禁用 npx tsc：无本地 typescript 时 npx 会拉到一个占位假 tsc 包，打印提示后静默 exit 0 → 假绿（D42）。
+TSC=""
+if [ -f node_modules/typescript/lib/tsc.js ]; then
+  TSC=node_modules/typescript/lib/tsc.js
+else
+  TSC="$(node -e "try{console.log(require.resolve('typescript/lib/tsc.js'))}catch{console.log('')}" 2>/dev/null || true)"
+fi
+if [ -z "$TSC" ] && [ -f "$PI/node_modules/typescript/lib/tsc.js" ]; then
+  TSC="$PI/node_modules/typescript/lib/tsc.js"
+fi
+if [ -z "$TSC" ]; then
+  echo "✗ 找不到真 typescript。请先 npm install（devDependencies 含 typescript）再跑 typecheck。" >&2
+  exit 1
+fi
+node "$TSC" -p tsconfig.check.json
 echo "✓ 类型检查通过 (0 errors)"

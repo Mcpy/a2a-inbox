@@ -33,7 +33,7 @@ interface Engine {
 }
 const ENGINE_KEY = Symbol.for("cpy.pi-a2a.engine.v3");
 // 引擎代码版本：inbox/envelope 改动须递增；reload 时若版本不符且空闲→重建引擎（避免旧类实例缺新方法）。
-const ENGINE_VERSION = "0.5.0-r49";
+const ENGINE_VERSION = "0.5.0-r50";
 const engine: Engine = ((globalThis as any)[ENGINE_KEY] ??= {
   config: null, configPath: null, inbox: null, envelope: null,
   instances: new Map(), running: new Set(), watchdog: null, baseDir: process.cwd(),
@@ -113,13 +113,16 @@ async function wakeSession(s: string, text: string): Promise<boolean> {
   if (inst) { try { inst.pi.sendUserMessage(text, { deliverAs: "followUp" }); return true; } catch (e) { log("wake via pi 失败，回退 pi-web", e); } }
   return await piWebWake(s, text);
 }
-async function lightInject(s: string, text: string): Promise<boolean> {
+// 轮间轻提醒 = steer 注入（r50）：当前轮 tool calls 执行完、下次 LLM call 前 drain（agent-loop.js:191），
+// agent 继续跑不中断会话，在当前轮内就看到提醒并取件（DSH 轮间注入体感）。区别于 followUp（整轮结束另起一轮）。
+// 重试间隙 loop 阻塞在 streamAssistantResponse 内，到不了 drain 点 → steer 不反复插入；当前轮内消费不跨轮 spawning 空轮。
+async function steerInject(s: string, text: string): Promise<boolean> {
   const inst = engine.instances.get(s);
   if (!inst) return false; // 未加载 → 降级唤醒
   try {
-    inst.pi.sendMessage({ customType: "a2a-notice", content: text, details: {} } as any, { triggerTurn: false, deliverAs: "nextTurn" });
+    inst.pi.sendUserMessage(text, { deliverAs: "steer" });
     return true;
-  } catch (e) { log("light inject 失败", e); return false; }
+  } catch (e) { log("steer inject 失败", e); return false; }
 }
 
 // ── 引擎启动 ──
@@ -143,7 +146,7 @@ async function startEngine(ctx?: any): Promise<void> {
       return id;
     },
     wake: wakeSession,
-    light: lightInject,
+    light: steerInject, // dep 名保留 light（轮间轻提醒通道），实现已是 steer 轮间注入
     log,
   });
   const envelope = new Envelope(engine.config, inbox, log);
@@ -171,7 +174,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_e, ctx) => {
     myCtx = ctx; myPi = pi;
-    mySessionId = ctx.sessionManager?.getSessionId?.() ?? ctx.sessionId ?? null;
+    mySessionId = ctx.sessionManager?.getSessionId?.() ?? (ctx as any).sessionId ?? null;
     if (mySessionId) engine.instances.set(mySessionId, { pi, ctx });
     if (!engine.envelope) await startEngine(ctx);
     if (ctx.hasUI) {
@@ -181,15 +184,30 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("agent_start", async () => {
     if (!mySessionId) return;
-    engine.running.add(mySessionId);
-    void mbOp("inbox/markDelivered", { sessionId: mySessionId }, () => engine.inbox?.markDelivered?.(mySessionId)).catch(() => {}); // 提醒投递进轮 = 消费（§5）
+    const sid = mySessionId;
+    engine.running.add(sid);
+    void mbOp("inbox/markDelivered", { sessionId: sid }, () => engine.inbox?.markDelivered?.(sid)).catch(() => {}); // 提醒投递进轮 = 消费（§5）
+  });
+  // steer 轮间投递不触发新 agent_start（当前轮内 drain），故 markDelivered 另挂 message_start：
+  // 识别 pi-a2a 提醒用户消息（"[a2a]" 前缀 + a2a_inbox 工具引导）→ 消费。markDelivered 幂等（if ns.queued），
+  // followUp 路径 agent_start 已先标记，此处 no-op，不会重复计 batchCount。
+  pi.on("message_start", async (e: any) => {
+    if (!mySessionId) return;
+    const sid = mySessionId;
+    const m = e?.message;
+    if (m?.role !== "user") return;
+    const text = Array.isArray(m.content) ? m.content.filter((c: any) => c?.type === "text").map((c: any) => c.text).join("") : (typeof m.content === "string" ? m.content : "");
+    if (text.startsWith("[a2a]") && text.includes("a2a_inbox")) {
+      void mbOp("inbox/markDelivered", { sessionId: sid }, () => engine.inbox?.markDelivered?.(sid)).catch(() => {});
+    }
   });
   pi.on("agent_settled", async () => {
     // 轮末收口挂 agent_settled（完全 settled、无自动重试/压缩/续跑后才触发）而非 agent_end：
     // agent_end 每次循环结束都发（含 429 自动重试前），会在重试间隙误回退 consuming→reply 报 fetch first。
     if (!mySessionId) return;
-    engine.running.delete(mySessionId);
-    await mbOp("inbox/turnEnd", { sessionId: mySessionId }, () => engine.inbox?.turnEnd?.(mySessionId)).catch(() => {}); // 轮末收口（§4.5 + 兜底）
+    const sid = mySessionId;
+    engine.running.delete(sid);
+    await mbOp("inbox/turnEnd", { sessionId: sid }, () => engine.inbox?.turnEnd?.(sid)).catch(() => {}); // 轮末收口（§4.5 + 兜底）
   });
   pi.on("session_shutdown", async () => {
     if (mySessionId) { engine.instances.delete(mySessionId); engine.running.delete(mySessionId); }
