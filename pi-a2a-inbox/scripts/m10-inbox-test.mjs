@@ -439,6 +439,33 @@ now += Math.floor(ORPHAN_GRACE_MS / 2) + ORPHAN_SCAN_MS + 1; // 又半个宽限�
 await mb.watchdogTick();
 check("50 会话回来清标记(再缺席重新计时不累计)", mb.visibleSessions("dsh").has(s54));
 
+// ── r50：轮间 steer 轻提醒（B 通用文本 + list 入口）；起新一轮 followUp 唤醒提醒不变 ──
+// 51 busy → steer 轻提醒文本 = B 通用（指 list，不写死 peer/计数 → 排队窗口盒子变化永不 stale）
+const s55 = "s55"; sessions.add(s55); busy.add(s55);
+calls.wake.length = 0; calls.light.length = 0;
+await recv(s55, F({ messageId: "r50a", topic: "steer探针" }), "dsh"); // busy → light(steer)
+check("51 忙时走轮间 steer", calls.light.length === 1 && calls.wake.length === 0);
+const steerTxt = calls.light[0].t;
+check("51 steer 文本指 list 通用触发", steerTxt.includes("a2a_inbox_list") && !steerTxt.includes("来自") && !steerTxt.includes("条待处理"));
+// 51b 合并：busy 再来一条（不同 peer）→ 不重复入队（仍 1 条 steer），通用文本无 stale
+await recv(s55, F({ messageId: "r50b", topic: "第二条" }), "qwenpaw");
+check("51 steer 合并不重复入队", calls.light.length === 1 && calls.wake.length === 0);
+busy.delete(s55);
+// 52 idle → followUp 起新一轮唤醒提醒不变（带发送方/计数 + fetch）
+const s56 = "s56"; sessions.add(s56);
+calls.wake.length = 0; calls.light.length = 0;
+await recv(s56, F({ messageId: "r50c", topic: "唤醒探针" }), "dsh"); // idle → wake
+check("52 闲时走 followUp 唤醒", calls.wake.length === 1 && calls.light.length === 0);
+const wakeTxt = calls.wake[0].t;
+check("52 唤醒提醒不变(发送方+计数+fetch)", wakeTxt.includes("来自 dsh") && wakeTxt.includes("条待处理") && wakeTxt.includes("a2a_inbox_fetch"));
+// 53 steer 投不进（未加载 light=false）→ 降级 followUp 唤醒
+const s57 = "s57"; sessions.add(s57); busy.add(s57);
+const origLight = deps.light; deps.light = async () => false; // 模拟未加载
+calls.wake.length = 0; calls.light.length = 0;
+await recv(s57, F({ messageId: "r50d" }), "dsh");
+check("53 steer 投不进降级唤醒", calls.wake.length === 1);
+deps.light = origLight; busy.delete(s57);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 fs.rmSync(path.dirname(file), { recursive: true, force: true });
 for (const [k, v] of Object.entries(SAVED_ENV)) process.env[k] = v; // 还原宿主 env
