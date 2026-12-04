@@ -216,6 +216,22 @@ agent 级配置（每个 agent 一份，键同名）：
 
 ## 安装
 
+### 从插件市场安装（推荐，普通用户走这条）
+
+已上架 AgentScope Platform 插件市场（v0.1.0）：
+
+> https://platform.agentscope.io/plugins/qwenpaw-a2a-inbox
+
+```sh
+qwenpaw plugin install https://agentscope-platform-sg-bucket.oss-accelerate.aliyuncs.com/plugin-platform/qwenpaw-a2a-inbox/0.1.0/qwenpaw-a2a-inbox-0.1.0.zip
+```
+
+市场包**不含 `tests/`**（发布包惯例），但行为契约都在包内：`-32048`
+（`SESSION_ARCHIVED`，归档会话投递拒绝）、孤儿回收、错误码表与协议 §9
+逐条一致。测试锁的是行为，行为在包里。
+
+### 开发 / 自建部署（维护者用，**不是**普通用户的安装路径）
+
 插件必须**真的**位于 `PLUGINS_DIR`（= `<WORKING_DIR>/plugins`）下：加载器对
 source 路径做 `(base / plugin_id).resolve()` 的「safe child」校验，**目录级软链
 会被解析穿**；`plugin.json` 自身若是软链也会被判「path escapes source
