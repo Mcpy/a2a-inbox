@@ -33,7 +33,7 @@ interface Engine {
 }
 const ENGINE_KEY = Symbol.for("cpy.pi-a2a.engine.v3");
 // 引擎代码版本：inbox/envelope 改动须递增；reload 时若版本不符且空闲→重建引擎（避免旧类实例缺新方法）。
-const ENGINE_VERSION = "0.5.0-r50";
+const ENGINE_VERSION = "0.5.0-r51";
 const engine: Engine = ((globalThis as any)[ENGINE_KEY] ??= {
   config: null, configPath: null, inbox: null, envelope: null,
   instances: new Map(), running: new Set(), watchdog: null, baseDir: process.cwd(),

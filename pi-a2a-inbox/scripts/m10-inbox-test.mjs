@@ -21,6 +21,7 @@ const failSessions = new Set(); // 硬约束②：模拟存在性查询失败（
 const busy = new Set();
 const calls = { wake: [], light: [], log: [] };
 let wakeOk = true;
+let lightOk = true;
 let created = 0;
 const deps = {
   now: () => now,
@@ -28,7 +29,7 @@ const deps = {
   sessionExists: async (s) => { if (failSessions.has(s)) throw new Error("storage jitter"); return sessions.has(s); },
   createSession: async () => { created++; const id = `new-${created}`; sessions.add(id); return id; },
   wake: async (s, t) => { calls.wake.push({ s, t }); return wakeOk; },
-  light: async (s, t) => { calls.light.push({ s, t }); return true; },
+  light: async (s, t) => { calls.light.push({ s, t }); return lightOk; },
   log: (...a) => { calls.log.push(a.join(" ")); },
 };
 const mb = new Inbox(file, deps);
@@ -148,14 +149,16 @@ await mb.turnEnd(s22); // reset batchCount
 await recv(s22, F({ messageId: "m22b" }));
 mb.markDelivered(s22); calls.wake.length = 0; now += WAKE_COOLDOWN_MS; await mb.turnEnd(s22);
 check("13 pending归零重置批", calls.wake.length === 1);
-// 23 看门狗：误判忙→light queued→T秒无活动→升级wake
+// 23 看门狗：light 投不进→降级 wake 拒收（hostQueued=false）→T秒无活动→升级wake
 const s23 = "s23"; sessions.add(s23); busy.add("s23");
 calls.wake.length = 0; calls.light.length = 0;
-await recv(s23, F({ messageId: "m23" })); // busy → light
-check("23 忙时轻提醒", calls.light.length === 1 && calls.wake.length === 0);
+lightOk = false; wakeOk = false;
+await recv(s23, F({ messageId: "m23" })); // busy → light false → 降级 wake false → hostQueued=false
+check("23 忙时 light 投不进降级", calls.light.length === 1 && calls.wake.length === 1);
 now += WATCHDOG_MS + 1; // 超时且无活动
 await mb.watchdogTick();
 check("23 看门狗升级唤醒", calls.wake.some(c => c.s === s23));
+lightOk = true; wakeOk = true;
 busy.delete("s23");
 // 25 restart 后 idle 积压：delivered=True queued=False，空闲 → 看门狗兜底唤醒（用户报的「积压不推理」）
 const s25 = "s25"; sessions.add(s25);
@@ -289,6 +292,7 @@ check("40 重启delivered失效重置", mb40.reminderState(s40).delivered === fa
 calls.wake.length = 0;
 await mb40.receive("dsh", s40, s40, F({ messageId: "b40new" })); // 重启后新入站（queued=false → 唤醒，非合并）
 check("40 重启后新入站能唤醒", calls.wake.some(c => c.s === s40));
+mb40.markDelivered(s40); // 模拟唤醒已 drain（delivered=true queued=false hostQueued=false），但消息仍 pending
 calls.wake.length = 0;
 now += WAKE_COOLDOWN_MS + WATCHDOG_MS + 1;
 await mb40.watchdogTick();
@@ -465,6 +469,27 @@ calls.wake.length = 0; calls.light.length = 0;
 await recv(s57, F({ messageId: "r50d" }), "dsh");
 check("53 steer 投不进降级唤醒", calls.wake.length === 1);
 deps.light = origLight; busy.delete(s57);
+
+// 54 r51：steer 可靠入队（hostQueued）→ 长工具 >60s 看门狗不升级 followUp（防两条提醒重复，用户 web 实测）
+const s58 = "s58"; sessions.add(s58); busy.add(s58);
+calls.wake.length = 0; calls.light.length = 0;
+await recv(s58, F({ messageId: "r51a" }), "dsh"); // busy → light(steer) ok → hostQueued=true
+check("54 忙时 steer 入队", calls.light.length === 1 && calls.wake.length === 0);
+check("54 hostQueued 标记", mb.reminderState(s58).hostQueued === true);
+now += WATCHDOG_MS + WAKE_COOLDOWN_MS + 1; // 长工具期间无新活动
+await mb.watchdogTick();
+check("54 steer 排队看门狗不升级 followUp(防重复)", calls.wake.length === 0);
+busy.delete(s58);
+// 54b 对照：wake 拒收（hostQueued=false）→ 看门狗仍升级重试
+const s59 = "s59"; sessions.add(s59);
+wakeOk = false;
+calls.wake.length = 0;
+await recv(s59, F({ messageId: "r51b" }), "dsh"); // idle → wake false → hostQueued=false
+check("54b 拒收 hostQueued=false", mb.reminderState(s59).hostQueued === false);
+now += WATCHDOG_MS + WAKE_COOLDOWN_MS + 1;
+await mb.watchdogTick();
+check("54b 拒收看门狗升级重试", calls.wake.length >= 1);
+wakeOk = true;
 
 console.log(`\n${pass} passed, ${fail} failed`);
 fs.rmSync(path.dirname(file), { recursive: true, force: true });

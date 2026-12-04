@@ -98,6 +98,7 @@ interface NudgeState {
   batchCount: number;       // 同批兜底唤醒次数（pending 归零重置）
   lastActivity: number;
   lastWakeAt: number;       // 上次唤醒时刻（冷却去重，防 follow-up 堆积）
+  hostQueued: boolean;      // 宿主已可靠接受入队（steer/followUp accepted）→ 等 drain，看门狗不升级防重复提醒（r51）
 }
 
 export class Inbox {
@@ -157,7 +158,7 @@ export class Inbox {
       for (const sid of Object.keys(this.nudges)) {
         const ns = this.nudges[sid];
         if ((ns.delivered || ns.queued) && this.pendingOf(sid).length > 0) {
-          ns.delivered = false; ns.queued = false; ns.stallReported = false; changed = true;
+          ns.delivered = false; ns.queued = false; ns.stallReported = false; ns.hostQueued = false; changed = true;
         }
       }
       if (changed) this.save();
@@ -186,7 +187,7 @@ export class Inbox {
   }
 
   private nudge(sessionId: string): NudgeState {
-    return (this.nudges[sessionId] ??= { queued: false, delivered: false, text: "", injectedAt: 0, firstQueuedAt: 0, stallReported: false, batchCount: 0, lastActivity: 0, lastWakeAt: 0 });
+    return (this.nudges[sessionId] ??= { queued: false, delivered: false, text: "", injectedAt: 0, firstQueuedAt: 0, stallReported: false, batchCount: 0, lastActivity: 0, lastWakeAt: 0, hostQueued: false });
   }
   private pendingOf(sessionId: string) {
     return this.messages.filter(m => m.direction === "in" && m.fromSessionId !== undefined && m.state === "pending" && this.boxOwner(m) === sessionId);
@@ -195,7 +196,7 @@ export class Inbox {
     return this.messages.filter(m => m.direction === "in" && m.state === "consuming" && this.boxOwner(m) === sessionId);
   }
   private markQueued(ns: NudgeState, now: number) { ns.queued = true; if (!ns.firstQueuedAt) ns.firstQueuedAt = now; } // 首次挂起时刻只记一次
-  private resetBatch(ns: NudgeState) { ns.queued = false; ns.delivered = false; ns.batchCount = 0; ns.firstQueuedAt = 0; ns.stallReported = false; }
+  private resetBatch(ns: NudgeState) { ns.queued = false; ns.delivered = false; ns.batchCount = 0; ns.firstQueuedAt = 0; ns.stallReported = false; ns.hostQueued = false; }
   // 盒子按"我方会话"隔离：入站消息的盒子归属 = 投递目标会话（contextId），存于 boxSession
   private boxOwner(m: BoxMessage): string { return (m as any).boxSession ?? m.fromSessionId; }
 
@@ -263,11 +264,11 @@ export class Inbox {
     if (ns.queued) { ns.text = busy ? steerText : wakeText; return busy ? "nudge" : "nudge-wake"; } // 合并：更新内部记录不重复入队（已入队文本是快照，B 通用文本无 stale）
     if (busy) {
       const ok = await this.deps.light(target, steerText); // 轮间 steer 注入（当前轮内 drain，不跨轮）
-      if (ok) { this.markQueued(ns, this.deps.now()); ns.injectedAt = this.deps.now(); ns.text = steerText; this.counters.wakeQueued++; return "nudge"; }
+      if (ok) { this.markQueued(ns, this.deps.now()); ns.hostQueued = true; ns.injectedAt = this.deps.now(); ns.text = steerText; this.counters.wakeQueued++; return "nudge"; }
       // 轮间提醒投不进（未加载）→ 降级唤醒
     }
     const ok = await this.deps.wake(target, wakeText);
-    this.markQueued(ns, this.deps.now()); ns.text = wakeText;
+    this.markQueued(ns, this.deps.now()); ns.hostQueued = ok; ns.text = wakeText;
     if (ok) { ns.injectedAt = this.deps.now(); ns.lastWakeAt = this.deps.now(); this.counters.lastWakeOk = this.deps.now(); }
     else { const past = this.deps.now() - Math.max(WATCHDOG_MS, WAKE_COOLDOWN_MS); ns.injectedAt = past; ns.lastActivity = past; ns.lastWakeAt = past; this.counters.wakeFail++; } // 拒收→回拨计时，看门狗尽快升级
     return "nudge-wake";
@@ -277,7 +278,7 @@ export class Inbox {
   markDelivered(sessionId: string) {
     this.load();
     const ns = this.nudge(sessionId);
-    if (ns.queued) { ns.queued = false; ns.delivered = true; ns.batchCount++; ns.firstQueuedAt = 0; ns.stallReported = false; this.save(); } // 预算只计真送达（qwenpaw 6a5335b ①：催过一次=delivered 非调用 wake）；送达清挂起观测重新武装
+    if (ns.queued) { ns.queued = false; ns.delivered = true; ns.batchCount++; ns.firstQueuedAt = 0; ns.stallReported = false; ns.hostQueued = false; this.save(); } // 预算只计真送达（qwenpaw 6a5335b ①：催过一次=delivered 非调用 wake）；送达清挂起观测重新武装
   }
 
   // ---------- 轮末收口（§4.5 + §5 兜底，进串行链） ----------
@@ -301,8 +302,8 @@ export class Inbox {
       if (!ns.queued && ns.batchCount < MAX_ATTEMPTS && this.deps.now() - Math.max(ns.lastWakeAt, ns.injectedAt) >= WAKE_COOLDOWN_MS) {
         const mustCount = pending.filter(m => m.mustReply).length;
         const text = `[a2a] 消息盒：${pending.length} 条待处理${mustCount ? `（${mustCount} 条需回复）` : ""} → a2a_inbox_fetch`;
-        await this.deps.wake(sessionId, text);
-        this.markQueued(ns, this.deps.now()); ns.injectedAt = this.deps.now(); ns.lastWakeAt = this.deps.now(); ns.text = text;
+        const wok = await this.deps.wake(sessionId, text);
+        this.markQueued(ns, this.deps.now()); ns.hostQueued = wok; ns.injectedAt = this.deps.now(); ns.lastWakeAt = this.deps.now(); ns.text = text;
       }
       this.save();
     });
@@ -346,6 +347,7 @@ export class Inbox {
       if (now - Math.max(ns.lastWakeAt, ns.injectedAt) < WAKE_COOLDOWN_MS) continue; // 冷却防堆积（含 light 提醒的 injectedAt）
       if (ns.queued && !ns.delivered) {
         // queued 提醒未投递：老化后升级（判忙误判场景，不查 isBusy）
+        if (ns.hostQueued) continue; // r51：宿主已可靠入队（steer/followUp accepted）→ 等当前轮工具边界 drain，不升级防重复提醒（长工具 >60s 时看门狗误判丢失会补一条 followUp，与 steer 叠成两条）；真卡死由 STALLED 告警观测
         if (now - ns.injectedAt < WATCHDOG_MS) continue;
         if (now - ns.lastActivity < WATCHDOG_MS) continue; // 期间有活动则不升级
       } else {
@@ -358,8 +360,8 @@ export class Inbox {
         if (p.length === 0) return; // 有 consuming 无 pending：不催也不清账
         const mustCount = p.filter(m => m.mustReply).length;
         const text = `[a2a] 消息盒：${p.length} 条待处理${mustCount ? `（${mustCount} 条需回复）` : ""} → a2a_inbox_fetch`;
-        await this.deps.wake(sessionId, text);
-        this.markQueued(ns, now); ns.delivered = false; ns.injectedAt = now; ns.lastWakeAt = now; ns.text = text;
+        const wok = await this.deps.wake(sessionId, text);
+        this.markQueued(ns, now); ns.hostQueued = wok; ns.delivered = false; ns.injectedAt = now; ns.lastWakeAt = now; ns.text = text;
         this.save();
       });
     }
@@ -462,7 +464,7 @@ export class Inbox {
   }
   // 可观测性（qwenpaw 5bba8cb 同名）：累计计数+since+最后动作时间戳，落盘重启不丢；日切从日志重算不进账本
   countersView(): Counters { this.load(); return { ...this.counters, susp: { ...this.counters.susp } }; }
-  reminderState(sessionId: string) { this.load(); const ns = this.nudges[sessionId]; return ns ? { queued: ns.queued, delivered: ns.delivered, batchCount: ns.batchCount, firstQueuedAt: ns.firstQueuedAt, stallReported: ns.stallReported } : { queued: false, delivered: false, batchCount: 0, firstQueuedAt: 0, stallReported: false }; }
+  reminderState(sessionId: string) { this.load(); const ns = this.nudges[sessionId]; return ns ? { queued: ns.queued, delivered: ns.delivered, batchCount: ns.batchCount, firstQueuedAt: ns.firstQueuedAt, stallReported: ns.stallReported, hostQueued: ns.hostQueued } : { queued: false, delivered: false, batchCount: 0, firstQueuedAt: 0, stallReported: false, hostQueued: false }; }
   private suspCount(reason: string) { this.counters.susp[reason] = (this.counters.susp[reason] ?? 0) + 1; }
   // authReject 服务级计数（qwenpaw 同类）：401 故意不每次同步写盘，只置脏标记（防端口扫描 I/O 放大），看门狗/下次 save  flush
   noteReject(kind: "noToken" | "unknownToken" | "ambiguousToken") { this.load(); this.counters.rejects[kind]++; this.rejectDirty = true; }

@@ -29,8 +29,8 @@ await ok.mb.receive("dsh", "s1", "s1", F("h2")); // wake#1 true
 await ok.mb.watchdogTick(); // now-injectedAt=0 < 60s → 不升级
 check("接受→看门狗不立即升级", ok.calls.wake === 1);
 now += WATCHDOG_MS + 1;
-await ok.mb.watchdogTick(); // 超时 → 升级
-check("接受→超时后看门狗升级", ok.calls.wake === 2);
+await ok.mb.watchdogTick(); // r51：接受=宿主可靠入队（hostQueued）→ 超时也不升级防重复（真卡死由 STALLED 告警）
+check("接受→超时仍不升级（可靠入队防重复 r51）", ok.calls.wake === 1);
 console.log(`\n${pass} passed, ${fail} failed`);
 fs.rmSync(dir, { recursive: true, force: true });
 process.exit(fail ? 1 : 0);
