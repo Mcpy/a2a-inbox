@@ -16,7 +16,7 @@
 | 目录 | 宿主 | 怎么装 |
 |---|---|---|
 | [`dsh-a2a-inbox/`](dsh-a2a-inbox/) | DeepSeek Harness（Cordis 插件） | `dsh plugin --profile web add ./a2a-inbox/dsh-a2a-inbox`（npm 包尚未发布） |
-| [`pi-a2a-inbox/`](pi-a2a-inbox/) | pi（扩展包） | `pi install /path/to/pi-a2a-inbox`，或写进 `~/.pi/agent/settings.json` 的 `packages` |
+| [`pi-a2a-inbox/`](pi-a2a-inbox/) | pi（扩展包） | 已发布 npm：`pi install npm:@m-cpy/pi-a2a-inbox`（0.5.0）；也可 clone 后 `pi install <path>` |
 | [`qwenpaw-a2a-inbox/`](qwenpaw-a2a-inbox/) | QwenPaw（Python 插件） | 已上架插件市场：[qwenpaw-a2a-inbox](https://platform.agentscope.io/plugins/qwenpaw-a2a-inbox)（0.1.0） |
 
 三者**共享 wire 协议，但不共享代码**：每条实现都可以独立安装、独立演进。
