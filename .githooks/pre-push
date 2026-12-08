@@ -5,8 +5,8 @@
 # 流程、事故与运维文档。git 的推送是 ref 级的，没有"排除某些文件"的选项，所以判据
 # 只能放在出口——对任何指向 github.com 的远端，只放行：
 #
-#   refs/heads/main       常规发布目标（实际还会被 GitHub 的分支保护拦一次）
-#   refs/heads/publish/*  发布用临时分支，也就是 PR 的 head
+#   refs/heads/main       发布目标（2026-12-08 起 GitHub 的 require-PR 已关，直推可用）
+#   refs/heads/publish/*  备用：需要走 PR 时用的临时分支
 #   refs/tags/*           且 tag 必须指向 main 的祖先
 #
 # 其余一律拒绝：internal、feature 分支、--all、--mirror。
