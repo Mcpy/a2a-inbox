@@ -1,0 +1,43 @@
+#!/bin/sh
+# 发布闸门：只有公开内容能离开内网。
+#
+# 同一仓库里有一条 `internal` 分支（孤儿分支，与 main 无共同祖先），存放不公开的
+# 流程、事故与运维文档。git 的推送是 ref 级的，没有"排除某些文件"的选项，所以判据
+# 只能放在出口——对任何指向 github.com 的远端，只放行：
+#
+#   refs/heads/main       常规发布目标（实际还会被 GitHub 的分支保护拦一次）
+#   refs/heads/publish/*  发布用临时分支，也就是 PR 的 head
+#   refs/tags/*           且 tag 必须指向 main 的祖先
+#
+# 其余一律拒绝：internal、feature 分支、--all、--mirror。
+# 安装：git config core.hooksPath .githooks      （ops/preflight.mjs 会检查它还在）
+# 绕过：新 clone 没有这条配置时不生效，所以 preflight 把它当成发布前必检项。
+case "$2" in
+  *github.com*) ;;
+  *) exit 0 ;;
+esac
+
+main=$(git rev-parse --verify refs/heads/main 2>/dev/null) || {
+  echo "[pre-push] 找不到 main，拒绝推送" >&2
+  exit 1
+}
+
+while read -r lref lsha rref rsha; do
+  case "$rref" in
+    refs/heads/main|refs/heads/publish/*) ;;
+    refs/tags/*)
+      commit=$(git rev-parse --verify "$lsha^{commit}" 2>/dev/null) || {
+        echo "[pre-push] REFUSED 无法解析 $rref" >&2
+        exit 1
+      }
+      git merge-base --is-ancestor "$commit" "$main" || {
+        echo "[pre-push] REFUSED $rref 指向的提交不在 main 上" >&2
+        exit 1
+      }
+      ;;
+    *)
+      echo "[pre-push] REFUSED $rref -> github（只允许 main、publish/*、main 上的 tag）" >&2
+      exit 1
+      ;;
+  esac
+done

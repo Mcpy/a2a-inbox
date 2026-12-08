@@ -14,6 +14,10 @@
  *      /vol1 — these mean the docs were written for one machine)
  *   4. Does it contain any secret listed in `.preflight-secrets`? That file is
  *      gitignored on purpose: the patterns ARE the secrets.
+ *   5. Is the publish gate installed? `.githooks/pre-push` is what keeps the
+ *      private `internal` branch off GitHub, but it only runs if
+ *      `core.hooksPath` points at it — and that is per-clone config, so a fresh
+ *      clone silently has no gate. This turns "silently no gate" into a failure.
  *
  * Usage: node ops/preflight.mjs
  * Exit:  0 all clear, 1 anything to fix.
@@ -99,7 +103,27 @@ if (!existsSync(secretsFile)) {
   hits === '' ? pass(`no secret from .preflight-secrets (${needles.length} patterns)`) : fail('a secret from .preflight-secrets is in the committed content', hits);
 }
 
-// 5. package name ↔ how it is mounted
+// 5. publish gate installed
+// `.githooks/pre-push` refuses any ref that is not main / publish/* / a tag on
+// main's ancestry whenever the remote URL names github.com. The script is
+// versioned, but the switch that makes git run it (`core.hooksPath`) is not:
+// it lives in `.git/config`, so a fresh clone has the script and no gate.
+const hookFile = join(ROOT, '.githooks', 'pre-push');
+const hooksPath = (() => {
+  try {
+    return git('config', '--get', 'core.hooksPath').trim();
+  } catch {
+    return '';
+  }
+})();
+hooksPath === '.githooks' && existsSync(hookFile)
+  ? pass('publish gate installed (core.hooksPath=.githooks)')
+  : fail(
+      'publish gate NOT installed — this clone would push the internal branch to GitHub unchallenged',
+      `core.hooksPath: ${hooksPath || '(unset)'}\n.githooks/pre-push: ${existsSync(hookFile) ? 'present' : 'MISSING'}\nfix: git config core.hooksPath .githooks`,
+    );
+
+// 6. package name ↔ how it is mounted
 // A bundle's `name` in cordis.patch.yml is the mount point; a mismatch does not
 // error, the plugin simply never loads. Same class for pi: a manifest pointing
 // at a directory that is not there loads nothing.
