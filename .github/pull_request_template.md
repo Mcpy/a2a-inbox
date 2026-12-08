@@ -11,7 +11,7 @@
 - [ ] 分支基于**当前** main，且只含本 PR 的提交（`git log --oneline main..HEAD`）
 - [ ] `git diff --stat main` 里**没有整文件缩水**——没有被探针/占位内容覆盖的真实文件
 - [ ] 删除的每一行都说得清为什么
-- [ ] `node ops/preflight.mjs` 通过（干净工作区、无绝对路径、无密钥）
+- [ ] `node ops/preflight.mjs` 通过（干净工作区、无绝对路径、无密钥、发布闸门已装：`git config core.hooksPath .githooks`）
 - [ ] 相关测试跑过，结果贴在这里
 - [ ] 不含本机路径、密钥、或个人环境信息
 

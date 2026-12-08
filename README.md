@@ -39,7 +39,8 @@ ops/  跨实现的契约检查（三个仓库对表）与发布前自查（prefl
 ```
 
 `ops/preflight.mjs` 在发布前跑一遍：工作区干净、没有嵌套 `.git`、没有绝对主机路径、
-没有 `.preflight-secrets` 里的字面量、包名与它被挂载的名字一致。
+没有 `.preflight-secrets` 里的字面量、包名与它被挂载的名字一致、发布闸门（`.githooks/pre-push`）
+已安装。最后一项是 per-clone 配置：新 clone 里跑 `git config core.hooksPath .githooks` 装一次。
 
 ## 一句话概括设计取舍
 
