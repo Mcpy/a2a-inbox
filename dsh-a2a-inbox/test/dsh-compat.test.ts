@@ -23,8 +23,8 @@ test('every supported prerelease satisfies npm peers and the DSH includePrerelea
       assert.ok(semver.satisfies(version, range as string, { includePrerelease: true }), `${name}: DSH rejected ${version}`);
     }
   }
-  // Fork delta: DSH peer ranges widen to `<0.3.0`, so 0.2.2 / 0.2.3 prereleases are supported.
-  for (const version of ['0.1.7-rc.1', '0.3.0-rc.1', '0.3.0', '0.3.1']) {
+  // Fork delta: DSH peer ranges widen to `<0.4.0`, so the 0.2.2 / 0.2.3 / 0.3.0 prereleases are supported.
+  for (const version of ['0.1.7-rc.1', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
     for (const [, range] of dshPeers) {
       assert.equal(semver.satisfies(version, range as string, { includePrerelease: true }), false, version);
     }
