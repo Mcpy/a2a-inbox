@@ -91,7 +91,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Mcpy/dsh-a2a-inbox.git"
+    "url": "git+https://github.com/Mcpy/a2a-inbox.git",
+    "directory": "dsh-a2a-inbox"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
@@ -106,5 +107,9 @@
     "test": "npm run build && node --import tsx --test \"test/**/*.test.ts\" && node test/client-bundle-smoke.mjs",
     "shots": "node scripts/capture-shots.mjs",
     "prepublishOnly": "node ../ops/preflight.mjs"
+  },
+  "homepage": "https://github.com/Mcpy/a2a-inbox/tree/main/dsh-a2a-inbox",
+  "bugs": {
+    "url": "https://github.com/Mcpy/a2a-inbox/issues"
   }
 }
