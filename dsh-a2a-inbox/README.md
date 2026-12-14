@@ -19,15 +19,15 @@ DeepSeek Harness（DSH）的 A2A 插件：把本机做成一个 **A2A v1.0** 对
 
 ## 安装
 
-从仓库装（npm 上还没有发布，这条现在就能用）：
+从 npm 装：
+
+    dsh plugin --profile web add @m-cpy/dsh-a2a-inbox
+    dsh --profile web
+
+也可以从仓库装（clone 后装本地路径）：
 
     git clone https://github.com/Mcpy/a2a-inbox
     dsh plugin --profile web add ./a2a-inbox/dsh-a2a-inbox
-    dsh --profile web
-
-发布到 npm 之后会多一条更短的：
-
-    dsh plugin --profile web add @m-cpy/dsh-a2a-inbox
 
 **profile 必须是 web 模板。** 全新执行 `dsh plugin --profile <新名字> add ...` 会建出一个只有
 `dsh-base` 的 profile，插件随后停在 `pending (waiting for service: webServer)`——**不报错，只是永远不激活**。
