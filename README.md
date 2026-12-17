@@ -17,7 +17,7 @@
 |---|---|---|
 | [`dsh-a2a-inbox/`](dsh-a2a-inbox/) | DeepSeek Harness（Cordis 插件） | 已发布 npm：`dsh plugin --profile web add @m-cpy/dsh-a2a-inbox`（0.8.0）；也可 clone 后 `dsh plugin --profile web add <path>` |
 | [`pi-a2a-inbox/`](pi-a2a-inbox/) | pi（扩展包） | 已发布 npm：`pi install npm:@m-cpy/pi-a2a-inbox`（0.6.1）；也可 clone 后 `pi install <path>` |
-| [`qwenpaw-a2a-inbox/`](qwenpaw-a2a-inbox/) | QwenPaw（Python 插件） | 已上架插件市场：[qwenpaw-a2a-inbox](https://platform.agentscope.io/plugins/qwenpaw-a2a-inbox)（0.1.0） |
+| [`qwenpaw-a2a-inbox/`](qwenpaw-a2a-inbox/) | QwenPaw（Python 插件） | 已上架插件市场：[qwenpaw-a2a-inbox](https://platform.agentscope.io/plugins/qwenpaw-a2a-inbox)（0.2.1） |
 
 三者**共享 wire 协议，但不共享代码**：每条实现都可以独立安装、独立演进。
 这正是它们能互相验证的原因——同一个规格被三套代码实现，跑通才算规格成立。

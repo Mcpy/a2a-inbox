@@ -219,12 +219,12 @@ agent 级配置（每个 agent 一份，键同名）：
 
 ### 从插件市场安装（推荐，普通用户走这条）
 
-已上架 AgentScope Platform 插件市场（v0.1.0）：
+已上架 AgentScope Platform 插件市场（v0.2.1）：
 
 > https://platform.agentscope.io/plugins/qwenpaw-a2a-inbox
 
 ```sh
-qwenpaw plugin install https://agentscope-platform-sg-bucket.oss-accelerate.aliyuncs.com/plugin-platform/qwenpaw-a2a-inbox/0.1.0/qwenpaw-a2a-inbox-0.1.0.zip
+qwenpaw plugin install https://agentscope-platform-sg-bucket.oss-accelerate.aliyuncs.com/plugin-platform/qwenpaw-a2a-inbox/0.2.1/qwenpaw-a2a-inbox-0.2.1.zip
 ```
 
 市场包**不含 `tests/`**（发布包惯例），但行为契约都在包内：`-32048`
@@ -354,7 +354,7 @@ PYTHONPATH=. python -m unittest discover -s tests
 ## 联调前置清单
 
 两端都必须支持 **`a2a-inbox/v1`（协议 v3）**：扩展 URI 一致、`a2a_reply` 判送达只认 `delivered` 回执。
-**版本号不必相同**——三份实现各自演化（DSH 0.6.0 / pi 0.5.0 / 本实现 0.1.0），可对齐的是协议不是版本。
+**版本号不必相同**——三份实现各自演化（DSH 0.8.0 / pi 0.6.1 / 本实现 0.2.1），可对齐的是协议不是版本。
 
 | 项 | 我这边的状态 |
 |---|---|
