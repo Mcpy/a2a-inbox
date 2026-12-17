@@ -1,5 +1,5 @@
 /**
- * @m-cpy/pi-a2a-inbox 0.5.0 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
+ * @m-cpy/pi-a2a-inbox 0.5.2 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
  * 信封层 envelope.ts（A2A 标准）+ 语义层 inbox.ts（消息盒子四态）+ 本文件（pi 适配）。
  * 回复是 agent 主动调用 a2a_reply 的动作；Task 只是投递回执。
  *
@@ -13,11 +13,10 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { loadConfig, saveConfig, configPath, type A2aConfig } from "./config.ts";
 import { Inbox, EXT_URI, effectiveConfigLine } from "./inbox.ts";
 import { Envelope } from "./envelope.ts";
-import { getSession } from "./worker.ts";
+import { createA2aSession, getSession } from "./worker.ts";
 
 // ── 进程级引擎单例 ──
 interface Engine {
@@ -33,7 +32,7 @@ interface Engine {
 }
 const ENGINE_KEY = Symbol.for("cpy.pi-a2a.engine.v3");
 // 引擎代码版本：inbox/envelope 改动须递增；reload 时若版本不符且空闲→重建引擎（避免旧类实例缺新方法）。
-const ENGINE_VERSION = "0.5.1-r51";
+const ENGINE_VERSION = "0.5.2-r52";
 const engine: Engine = ((globalThis as any)[ENGINE_KEY] ??= {
   config: null, configPath: null, inbox: null, envelope: null,
   instances: new Map(), running: new Set(), watchdog: null, baseDir: process.cwd(),
@@ -138,13 +137,9 @@ async function startEngine(ctx?: any): Promise<void> {
     now: () => Date.now(),
     isBusy: (s) => engine.running.has(s),
     sessionExists: async (s) => !!(await getSession(s)),
-    createSession: async () => {
-      const cwd = path.join(engine.baseDir, ".a2a-sessions"); // 工作区根（可写），不用 process.cwd()（npm 安装目录只读→EACCES）
-      fs.mkdirSync(cwd, { recursive: true });
-      const id = crypto.randomUUID();
-      SessionManager.create(cwd, undefined, { id } as any);
-      return id;
-    },
+    // 真实落盘 + 落盘验证（DSH 2026-12-17 幽灵会话修复）：旧版 SessionManager.create 后丢弃实例，
+    // 会话文件永不落盘 → list/get 查不到、无法唤醒，消息被挂 session-gone 而回执假 delivered
+    createSession: () => createA2aSession(engine.baseDir),
     wake: wakeSession,
     light: steerInject, // dep 名保留 light（轮间轻提醒通道），实现已是 steer 轮间注入
     log,

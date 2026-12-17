@@ -208,7 +208,17 @@ export class Inbox {
     if (!fields.senderSessionId) { const e: any = new Error("INVALID_PARAMS: senderSessionId required"); e.code = -32602; throw e; }
     // 目标会话解析：空→新建；非空未知→拒绝（§2，调用方 envelope 已校验，这里再兜底）
     let target = rawContext;
-    if (!target) target = await this.deps.createSession();
+    if (!target) {
+      target = await this.deps.createSession();
+      // 幽灵会话护栏（DSH 2026-12-17）：新建会话必须已持久化、可被 sessions/list/get 发现，
+      // 否则拒绝入站（-32603），绝不回假 delivered——旧版 create 只构造内存 header 不落盘，
+      // ACK 后看门狗把消息挂成 session-gone，对端以为送达实际永远无人消费。
+      if (!(await this.deps.sessionExists(target))) {
+        const e: any = new Error("SESSION_CREATE_FAILED: created session is not persisted/discoverable");
+        e.code = -32603;
+        throw e;
+      }
+    }
     else if (!(await this.deps.sessionExists(target))) { const e: any = new Error("Session not found on this side"); e.code = -32040; throw e; } // 不回显调用方给的 id（DSH：减少被当作“确认过此名字”的错觉）
 
     return this.enqueue(target, async () => {

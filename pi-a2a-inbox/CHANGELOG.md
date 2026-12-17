@@ -3,6 +3,19 @@
 All notable changes to `@m-cpy/pi-a2a-inbox` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); versions match `package.json`.
 
+## [0.5.2] - 2026-12-17
+
+### Fixed
+- **Ghost sessions on `newSession:true`** (reported by DSH, 2026-12-17): `createSession` called `SessionManager.create()` and discarded the instance. pi's `SessionManager` only builds the header in memory — the session file is written lazily on the first user/assistant message (`_hasConversation` gate in `_persist`). With no message ever appended, the session never existed on disk: `sessions/list` / `sessions/get` could not find it, the host could not resume/wake it, and the watchdog suspended the inbound message as `session-gone` — while the sender had received a `delivered:true` receipt. New sessions are now created via `createA2aSession()` (worker.ts): appends an initial user message to force persistence, verifies the session file exists on disk before returning the id, and throws instead of returning a ghost id.
+- **Honest receipt for unpersisted new sessions**: `inbox.receive()` now re-checks `sessionExists()` after `createSession()`; if the created session is not discoverable it rejects with `-32603 SESSION_CREATE_FAILED` instead of ACKing `delivered:true` (defense in depth behind the creation-side fix).
+
+### Added
+- `m16-newsession-real-test.mjs`: real-path regression (real `SessionManager` + real inbox/envelope assembly, isolated `PI_CODING_AGENT_DIR`/temp workspace/ephemeral ports): create → on-disk file + `getSession`/`listSessions` visible → `SendMessage` without contextId → `sessions/list`/`sessions/get` discoverable → wake callback fired → fetch → reply delivered over the wire to a second real envelope; includes a ghost-session negative control (old create-only behavior) that must fail discovery and be rejected by `receive()`.
+
+### Notes
+- Affects 0.5.0/0.5.1 (same `createSession` code). Wake-rejection semantics for *existing* sessions are unchanged (queued + watchdog escalation, #15); the fix guarantees the session exists before any `delivered` receipt.
+- `ENGINE_VERSION` bumped to `0.5.2-r52` (reload rebuilds idle engines).
+
 ## [0.5.1] - 2026-12-04
 
 ### Changed

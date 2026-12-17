@@ -168,7 +168,7 @@ Counters: `recv/dup/returned/wakeQueued/wakeFail/susp.*/lastInbound/lastClaim/la
 ## Tests
 
 ```bash
-bash scripts/run-v3-tests.sh   # m2 sessions / m10 inbox / m11 envelope / m13 single-writer / m14 wake honesty / m15 crash recovery
+bash scripts/run-v3-tests.sh   # m2 sessions / m10 inbox / m11 envelope / m13 single-writer / m14 wake honesty / m15 crash recovery / m16 newSession ghost regression
 bash scripts/typecheck.sh
 ```
 
