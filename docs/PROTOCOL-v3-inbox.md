@@ -144,7 +144,7 @@ L1 完全合规（含官方 extension 声明机制），L2 是本项目自定义
 - 取走必回消息 → `consuming`；取走不必回消息 → 直接 `done`，返回里带 `remainingPending`。
 - `a2a_reply` 成功才 `done`；失败时返回可重试信息。**出站 `messageId` 与该条入站消息绑定、重试复用**（§2.2），agent 不用管；成功判据是收到 `delivered:true` 回执（§4 第 6 条）。
 - `a2a_inbox_drop` **只能删挂起消息**，按 id 删（支持批量，不给"全部清空"，防误删）。
-- **`a2a_current_session` 只回答"我这条会话的 wire id 与当前可投递性"**：零参数、只读、本地，注册不依赖 outbound peer 或 A2A 配置，也没有当前会话上下文时必须报错且不输出 id / deliverable。`deliverable` 必须与真实入站准入同源（服务是否监听、本 agent 是否暴露、会话存在/未归档、是否顶层等），**不得**用 `sessions/list` 可见性判断；只有顶层会话保证可投递，subagent/侧聊不得声称 `yes`；判不出来写 `unknown`。正常路径首行为 id（原值，不补/不剥前缀），空行之后是 Hints 块（投递方向、可见集不影响投递、deliverable 三态）；具体 reason 文案各端自定，状态自身要一致。输出不含 token、其他会话、cwd；不改 wire，投递仍需要 per-peer Bearer。
+- **`a2a_current_session` 只回答"我这条会话的 wire id 与当前可投递性"**：零参数、只读、本地，注册不依赖 outbound peer 或 A2A 配置，也没有当前会话上下文时必须报错且不输出 id / deliverable。`deliverable` 必须与真实入站准入同源（服务是否监听、本 agent 是否暴露、会话存在/未归档、是否顶层等），**不得**用 `sessions/list` 可见性判断；只有顶层会话保证可投递，subagent/侧聊不得声称 `yes`；判不出来写 `unknown`。**不得仅凭 turn fork 血统判成 `no`**：用户主动分叉的正常会话（turn fork，新会话 id、仅以 fork 血统关联父会话）仍可投递；宿主模型明确表示 subagent/侧聊的字段（如 `parent_session_id` / `root_session_id`、`source=subagent`、`group_id=subagents`）可作为确证非顶层的依据；仅有父链接而无法确证 subagent/侧聊时写 `unknown`，确证 subagent/侧聊才写 `no`。正常路径首行为 id（原值，不补/不剥前缀），空行之后是 Hints 块（投递方向、可见集不影响投递、deliverable 三态）；具体 reason 文案各端自定，状态自身要一致。输出不含 token、其他会话、cwd；不改 wire，投递仍需要 per-peer Bearer。
 **挂起消息的统一可见性口径**（2026-12-01 三家确认，避免"某侧能挂起但看不见/删不掉"）：
 
 | 面 | 规则 |

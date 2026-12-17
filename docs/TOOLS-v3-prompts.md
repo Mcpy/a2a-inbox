@@ -268,6 +268,7 @@ Hints:
 - 第三方解析约定：首行取 id，含 `deliverable:` 的行取状态；**不要**依赖某一端的具体 reason 文案。
 - `deliverable` 判定必须与**真实入站准入同源**（是否在监听/可暴露、会话是否存在、是否归档、是否顶层等），**不得**用 `sessions/list` 可见性（peer 披露面）推断；只有确证可投递才写 `yes`，只有确证不可投递才写 `no`，判不出来一律 `unknown`。
 - 只有顶层会话保证可投递；subagent / 侧聊等非顶层会话**不得声称 `yes`**（能确定时写 `no`，不能确定时写 `unknown`）。
+- **不得仅凭 turn fork 血统判成 `no`**：宿主内由用户主动分叉的正常会话（turn fork，新会话 id、仅以 `parent_chat_id` 一类 fork 血统关联父会话，`source` / `group_id` 等继承正常会话）仍可投递。宿主模型中明确表示 subagent/侧聊的字段（如 `parent_session_id` / `root_session_id`、`source=subagent`、`group_id=subagents`）可作为确证非顶层的依据；若宿主只知道存在父链接、无法确证是 subagent/侧聊，写 `unknown`，不得写 `no`。能确认顶层可写 `yes`，确证 subagent/侧聊等非顶层才写 `no`。
 
 **错误路径**：拿不到当前会话上下文时，返回明确错误（例如 `No current session context: this tool only works inside a conversation turn.`），**不输出 id，也不输出 deliverable 行**。
 
