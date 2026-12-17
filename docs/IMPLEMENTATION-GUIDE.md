@@ -1,7 +1,7 @@
 # 实现指南：写一个 a2a-inbox 兼容的插件
 
 **读者**：要在自己宿主上实现这套协作协议的第三方（第一个读者：qwenpaw）。
-**配套**：`PROTOCOL-v3-inbox.md`（规范，查细节时用）、`TOOLS-v3-prompts.md`（7 个工具的字面文本）。
+**配套**：`PROTOCOL-v3-inbox.md`（规范，查细节时用）、`TOOLS-v3-prompts.md`（8 个工具的字面文本）。
 **来源**：三套**独立实现**（DSH / pi / qwenpaw），各自实机跑通并双向/三向联调过。
 **状态**：v1.4 定稿（2026-12-01），经三套实现的作者交叉复查（含送达诚实性互查）。
 v1.4 变更：补三条时序/身份类踩坑（#22–#24：两层归一化、重试正文、孤儿盒子）；宿主适配补"启动期对端不可达"与"崩溃点在 consuming"；踩坑表按号排序并标注**证据分级**。
@@ -85,7 +85,7 @@ v1.4 变更：补三条时序/身份类踩坑（#22–#24：两层归一化、�
 | 2 | `receive()`：落盒 + 决定提醒 | 空闲→`nudge-wake`、在跑→`nudge`、重复 `(peer,messageId)`+同正文幂等、同 id 异文 `-32043` |
 | 3 | 身份：Bearer → peer | 专属 token 记对名字；共享 token 记 `peer` |
 | 4 | `SendMessage` 返回**回执** | 回执含 `delivered/sessionId/queueDepth/mode/duplicate/mustReply` |
-| 5 | 7 个工具 | 描述按 `TOOLS-v3-prompts.md` |
+| 5 | 8 个工具 | 描述按 `TOOLS-v3-prompts.md` |
 | 6 | 轮末结算 + 看门狗 | 取走未回会回盒并再催；同批最多 3 次 |
 | 7 | 双端联调 | 四方向：发/收/取/回，各一次 |
 

@@ -2,7 +2,7 @@
 
 状态：**已实现并实机验收**（2026-12-02）。三套独立实现（DSH / pi / qwenpaw）互测通过，保留期与可观测性口径三家对齐（§9.5.1–§9.5.3、§9.6）；DSH 侧 176 单测 / 39 项离线契约检查
 取代：`PROTOCOL-v2.md`、`STATUS-2026-11-29-frozen.md` 的协议部分
-配套：`TOOLS-v3-prompts.md`（7 个工具的字面文本）
+配套：`TOOLS-v3-prompts.md`（8 个工具的字面文本）
 定位：**A2A 只当信封，协作语义走私有 extension**
 
 ## 这份文档集怎么用（只读三份就能实现）
@@ -11,7 +11,7 @@
 |---|---|---|
 | **本文件**（PROTOCOL） | 契约：状态机、id、wire、错误码、验收点、保留期与可观测性口径 | 当规范读；与实现冲突时以它为准 |
 | `IMPLEMENTATION-GUIDE.md` | 经验：分层、接线、宿主适配、**27 条踩坑**、8 条验收纪律 | 动手前读 §1–§3，卡住查 §8，交付前过 §6.5 |
-| `TOOLS-v3-prompts.md` | 文案：7 个工具的描述/参数/返回/提示词 | 照它翻成英文实现 |
+| `TOOLS-v3-prompts.md` | 文案：8 个工具的描述/参数/返回/提示词 | 照它翻成英文实现 |
 
 `STATUS-*.md`、`REVIEW-*.md`、`INCIDENT-*` 是**实现与评审记录**，不是规格——实现者不必读，出了分歧再来查证据。
 
@@ -131,6 +131,7 @@ L1 完全合规（含官方 extension 声明机制），L2 是本项目自定义
 | `a2a_inbox_fetch` | `{messageId?, messageIds?, fromSuspended?}` | `{messages:[{messageId,from,fromSessionId,topic,mustReply,body,receivedAt,attempts,reappeared}], remainingPending}` |
 | `a2a_reply` | `{messageId, body, topic?, mustReply?}` | `{ok, state, attempt?, remainingTries?, error?}` |
 | `a2a_inbox_drop` | `{messageIds:[...], reason}` | `{dropped, remainingSuspended}` |
+| `a2a_current_session` | — | 纯文本：首行裸 `senderSessionId`；空行 + `Hints:` 块；`deliverable: yes\|no (reason)\|unknown (reason)` |
 
 规则：
 
@@ -143,6 +144,7 @@ L1 完全合规（含官方 extension 声明机制），L2 是本项目自定义
 - 取走必回消息 → `consuming`；取走不必回消息 → 直接 `done`，返回里带 `remainingPending`。
 - `a2a_reply` 成功才 `done`；失败时返回可重试信息。**出站 `messageId` 与该条入站消息绑定、重试复用**（§2.2），agent 不用管；成功判据是收到 `delivered:true` 回执（§4 第 6 条）。
 - `a2a_inbox_drop` **只能删挂起消息**，按 id 删（支持批量，不给"全部清空"，防误删）。
+- **`a2a_current_session` 只回答"我这条会话的 wire id 与当前可投递性"**：零参数、只读、本地，注册不依赖 outbound peer 或 A2A 配置，也没有当前会话上下文时必须报错且不输出 id / deliverable。`deliverable` 必须与真实入站准入同源（服务是否监听、本 agent 是否暴露、会话存在/未归档、是否顶层等），**不得**用 `sessions/list` 可见性判断；只有顶层会话保证可投递，subagent/侧聊不得声称 `yes`；判不出来写 `unknown`。正常路径首行为 id（原值，不补/不剥前缀），空行之后是 Hints 块（投递方向、可见集不影响投递、deliverable 三态）；具体 reason 文案各端自定，状态自身要一致。输出不含 token、其他会话、cwd；不改 wire，投递仍需要 per-peer Bearer。
 **挂起消息的统一可见性口径**（2026-12-01 三家确认，避免"某侧能挂起但看不见/删不掉"）：
 
 | 面 | 规则 |

@@ -1,7 +1,7 @@
 # v3 工具描述与返回提示词（评审稿）
 
 配套：`PROTOCOL-v3-inbox.md` §3（工具面）
-状态：已确认并**已实现**（英文版在 `src/outbound.ts`，2026-12-01 实机验证 7 个工具全部可用）；本中文稿为语义基准
+状态：已确认并**已实现**（三套实现各自维护英文版，2026-12-17 实机验证 8 个工具全部可用）；本中文稿为语义基准
 
 ---
 
@@ -15,7 +15,7 @@
 6. **语言**：本稿中文只是语义基准，**实现一律英文**——工具名、description、参数说明、返回文案、错误文案都写英文；翻译只换措辞，不改语义、不改 tool 名/字段名/错误码。唯一例外是 §5 的**提醒/催办文案**：那是会话里给人看的话，按宿主工作语言本地化（两端都写中文），不进工具面。
 7. **自查判据**：用 `grep -P '[\x{4e00}-\x{9fff}]'` 扫工具层源码，命中应当只落在注释上；一旦命中字符串，就该翻。
 
-七个工具一句话：
+八个工具一句话：
 
 | 工具 | 一句话 |
 |---|---|
@@ -26,6 +26,7 @@
 | `a2a_inbox_fetch` | 取正文（消费，必回的要回） |
 | `a2a_reply` | 回某一条（默认不再要求回复） |
 | `a2a_inbox_drop` | 丢弃挂起消息 |
+| `a2a_current_session` | 我当前会话的 id（给对端精准投递用） |
 
 ---
 
@@ -241,7 +242,42 @@
 
 ---
 
-## 8. 已定（2026-11-30）
+## 8. `a2a_current_session`
+
+**description**
+
+> 返回**本会话**的 A2A 可投递 id——即本端在 wire 上使用的 `senderSessionId` 原值，不补/不剥前缀、不做映射。
+> 用户问"当前会话 id"、或对端需要一个能把消息投进**这条既有会话**的 id 时调用；要回应盒子里已有的消息请用 `a2a_reply`，**不要**用它找对端的会话（那是 `a2a_send.sessionId`）。
+> 零参数、只读、本地；不发送、不改状态。即使没有 peer 连接或 A2A 配置也照常返回 id（`deliverable` 如实标注）。
+
+**参数**：无
+
+**返回**（纯文本，固定结构）：
+
+```
+<裸 session id>
+
+Hints:
+- Peers deliver here with a2a_send(sessionId=<id>). To answer a message already in your box, use a2a_reply.
+- Whether the peer's a2a_sessions lists this conversation does not affect delivery: sending by id works even when it is not listed.
+- deliverable: yes | no (<reason>) | unknown (<reason>)
+```
+
+- 首行**只有** id（原值，三端同一语义；具体 id 形态由各端宿主决定）。
+- 空行后是英文 Hints 块；三条的语义固定（投递方向、可见集说明、deliverable 三态），**措辞可各端自定**，但顺序与含义一致，且 deliverable 是三态之一、正常路径始终输出。
+- 第三方解析约定：首行取 id，含 `deliverable:` 的行取状态；**不要**依赖某一端的具体 reason 文案。
+- `deliverable` 判定必须与**真实入站准入同源**（是否在监听/可暴露、会话是否存在、是否归档、是否顶层等），**不得**用 `sessions/list` 可见性（peer 披露面）推断；只有确证可投递才写 `yes`，只有确证不可投递才写 `no`，判不出来一律 `unknown`。
+- 只有顶层会话保证可投递；subagent / 侧聊等非顶层会话**不得声称 `yes`**（能确定时写 `no`，不能确定时写 `unknown`）。
+
+**错误路径**：拿不到当前会话上下文时，返回明确错误（例如 `No current session context: this tool only works inside a conversation turn.`），**不输出 id，也不输出 deliverable 行**。
+
+**附加提示词**：无（Hints 已在返回里）。
+
+**边界**：输出只有当前会话 id + Hints，不含 token、其他会话、cwd；id 不是凭据，投递仍需 per-peer Bearer；不改 wire 协议。
+
+---
+
+## 9. 已定（2026-11-30）
 
 1. **`a2a_reply` 对 `done` 的消息：拒绝**（`MESSAGE_ALREADY_DONE`）。允许"补一句致意"就多一条礼节性续聊通道，与堵互回的初衷相悖；要接着说只能 `a2a_send`。
 2. **不加"疑似在提问但没标 mustReply"的启发式提醒**。漏标靠 description 里那句"在提问、请确认、等结果时必须置 true"约束。
@@ -253,4 +289,4 @@
 5. **失败语义绝不含"兜底"**：回信失败（含 `-32040`）只计数、不换目标、不代建会话；三次 → `suspended`，对用户可见。
 6. **`mode` 只有四种**：`nudge-wake` / `nudge` / `queued` / `duplicate`（见 `PROTOCOL-v3-inbox.md` §9.2）。没有 `quiet`，别发明第五种。
 
-至此 7 个工具的描述、参数说明、返回结构与附加提示词均无待定项。
+至此 8 个工具的描述、参数说明、返回结构与附加提示词均无待定项。
