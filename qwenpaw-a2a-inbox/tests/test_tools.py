@@ -417,16 +417,15 @@ if __name__ == "__main__":
     unittest.main()
 
 
-
 class _StubRegistry:
-    """sidecar 注册表替身：决定这个 agent 有没有对外服务面。"""
+    """serving registry 替身：``get(agent_id)`` 与真实注册表同语义。"""
 
-    def __init__(self, exposed: bool) -> None:
-        self._exposed = exposed
+    def __init__(self, services: dict) -> None:
+        self._services = services
 
     def get(self, agent_id: str):
-        """暴露时返回一个服务面，否则 ``None``（与真实注册表同语义）。"""
-        return object() if self._exposed else None
+        """按 agent id 取服务面。"""
+        return self._services.get(agent_id)
 
 
 class _StubChatManager:
@@ -451,113 +450,230 @@ class _StubResolverPort:
         return self._chat_id
 
 
-class _StubRuntime:
-    """一个 agent 的运行时替身。"""
+class _StubService:
+    """serving AgentService 替身（入站真正用的那个对象）。"""
 
-    def __init__(self, *, chat_id="chat-1", chat=None, agent_id="default",
-                 enabled=True) -> None:
-        self.agent_id = agent_id
-        self.config = SimpleNamespace(server=SimpleNamespace(enabled=enabled))
+    def __init__(self, *, chat_id="chat-1", chat=None) -> None:
         self.port = _StubResolverPort(chat_id)
         self.workspace = SimpleNamespace(chat_manager=_StubChatManager(chat))
 
 
-class _StubHost:
-    """插件实例替身。``sidecar=None`` 表示**没有**这些属性（非插件宿主）。"""
+def _serving_state(*, known=True, listening=True, serving=None):
+    """造一份进程级服务面状态（模块对象的替身）。"""
+    return SimpleNamespace(known=known, listening=listening, serving=serving)
 
-    def __init__(self, runtime, *, sidecar=True, exposed=True, ready=True) -> None:
-        self._runtime = runtime
-        self._ready = ready
-        if sidecar is not None:
-            self._sidecar_server = object() if sidecar else None
-            self._sidecar_port = 9100 if sidecar else None
-            self._registry = _StubRegistry(exposed)
 
-    async def runtime_for_ready(self, workspace_id: str):
-        """没装配好就返回 ``None``（真实实现会抛 InboxError）。"""
-        return self._runtime if self._ready else None
+def _top_chat(**extra):
+    """一条顶层 console chat 记录（字段齐全、可判定）。"""
+    base = dict(
+        archived_at=None,
+        source="chat",
+        group_id="default",
+        parent_session_id=None,
+        root_session_id=None,
+        parent_chat_id=None,
+    )
+    base.update(extra)
+    return SimpleNamespace(**base)
 
 
 class CurrentSessionContractTest(unittest.IsolatedAsyncioTestCase):
-    """``a2a_current_session`` 的三方契约 v2 守卫。
+    """``a2a_current_session`` 的三方契约 v2 + 0.2.1 修复守卫。
 
-    锁住四件事：首行**只有** id、空行之后才是 ``Hints:`` 块、正常路径必带
-    deliverable 三态之一、错误路径既不给 id 也不给 deliverable 行。
+    判据只读「正在承载监听的服务面」：工具绑定的实例是否激活**不影响**结论
+    （D1 回归）；子会话 / 侧聊一律不声称可投递（D2 回归）；拿不到一律
+    ``unknown``，绝不用 ``no`` 冒充。
     """
 
     SESSION = "a2a-0123456789ab"
+    AGENT = "default"
 
-    def _ctx(self, session_id: str = SESSION):
-        return SimpleNamespace(session_id=session_id, workspace_id="w")
+    def _ctx(self, session_id: str = SESSION, workspace_id: str = AGENT):
+        return SimpleNamespace(session_id=session_id, workspace_id=workspace_id)
 
-    async def _call(self, host, ctx):
+    def _patch_surface(self, state):
+        """把 ``_serving_surface`` 换成给定状态（还原由 addCleanup 负责）。"""
+        original = tools_impl._serving_surface
+        tools_impl._serving_surface = lambda: state
+        self.addCleanup(setattr, tools_impl, "_serving_surface", original)
+
+    async def _call(self, ctx, host=None):
         """跑一次 handler，返回 (文本, is_error)。"""
-        spec = tools_impl.make_a2a_current_session(host, "📮")
+        spec = tools_impl.make_a2a_current_session(host or SimpleNamespace(), "📮")
         result = await spec.handler(ctx, {})
         blocks = list(result.content or ())
         text = "\n".join(getattr(b, "text", "") or "" for b in blocks)
         return text, bool(getattr(result, "is_error", False))
 
-    async def test_first_line_is_the_bare_id_then_hints(self) -> None:
-        """首行只有 id；第二行空行；Hints 块在后；正常路径必带 deliverable。"""
-        host = _StubHost(_StubRuntime(chat=SimpleNamespace(archived_at=None)))
-        text, is_error = await self._call(host, self._ctx())
+    async def test_top_level_session_is_yes_with_bare_id_first_line(self) -> None:
+        """首行只有 id；空行；Hints；正常路径必带 deliverable。"""
+        service = _StubService(chat=_top_chat())
+        self._patch_surface(
+            _serving_state(serving=_StubRegistry({self.AGENT: service}))
+        )
+        text, is_error = await self._call(self._ctx())
         self.assertFalse(is_error)
         lines = text.split("\n")
         self.assertEqual(lines[0], self.SESSION, "首行必须只有 id")
         self.assertEqual(lines[1], "", "id 之后必须是空行")
         self.assertIn("Hints:", text)
         self.assertIn("deliverable: yes", text)
-        self.assertIn(f"a2a_send(sessionId={self.SESSION})", text)
+
+    async def test_d1_lazy_activation_window_reads_the_serving_surface(self) -> None:
+        """D1 回归：工具绑定的实例**尚未激活**（没有 ``_sidecar_server``、
+        ``runtime_for_ready`` 一调用就抛）时，结论仍由服务面决定——必须是
+        yes，而且**不许**触发懒激活（判定必须只读）。"""
+
+        class _UnactivatedHost:
+            async def runtime_for_ready(self, _wid):
+                raise AssertionError("只读判定不得触发运行时装配/实例接管")
+
+        service = _StubService(chat=_top_chat())
+        self._patch_surface(
+            _serving_state(serving=_StubRegistry({self.AGENT: service}))
+        )
+        text, _ = await self._call(self._ctx(), host=_UnactivatedHost())
+        self.assertIn("deliverable: yes", text)
+        self.assertNotIn("inbound service not listening", text)
+
+    async def test_not_listening_is_no_only_when_positively_recorded(self) -> None:
+        """服务面明确记着「没在监听」才给 no；从未记录过只能是 unknown。"""
+        self._patch_surface(_serving_state(listening=False, serving=None))
+        text, _ = await self._call(self._ctx())
+        self.assertIn("deliverable: no (inbound service not listening)", text)
+
+        self._patch_surface(_serving_state(known=False))
+        text, _ = await self._call(self._ctx())
+        self.assertIn(
+            "deliverable: unknown (cannot determine: no serving surface recorded)",
+            text,
+        )
+        self.assertNotIn("deliverable: yes", text)
+
+        self._patch_surface(None)
+        text, _ = await self._call(self._ctx())
+        self.assertIn("deliverable: unknown", text)
+
+    async def test_serving_registry_missing_is_unknown_not_no(self) -> None:
+        """监听位为真但拿不到 registry → unknown，不许猜。"""
+        self._patch_surface(_serving_state(serving=None))
+        text, _ = await self._call(self._ctx())
+        self.assertIn(
+            "deliverable: unknown (cannot determine: serving surface unavailable)",
+            text,
+        )
+
+    async def test_agent_not_on_the_serving_surface_is_no(self) -> None:
+        """serving registry 里没有这个 agent = 真实入站也没有它的服务面。"""
+        self._patch_surface(_serving_state(serving=_StubRegistry({})))
+        text, _ = await self._call(self._ctx())
+        self.assertIn("deliverable: no (this agent is not exposed)", text)
+
+    async def test_session_and_archive_checks_use_the_serving_service(self) -> None:
+        """解析不到 = -32040；归档 = -32048；拿不到 chat 记录 = unknown。"""
+        for service, needle in (
+            (_StubService(chat_id=None), "no (unknown session on this agent)"),
+            (
+                _StubService(chat=_top_chat(archived_at="2026-12-01")),
+                "no (session archived)",
+            ),
+            (
+                _StubService(chat=None),
+                "unknown (cannot determine: chat record unavailable)",
+            ),
+        ):
+            with self.subTest(needle=needle):
+                self._patch_surface(
+                    _serving_state(serving=_StubRegistry({self.AGENT: service}))
+                )
+                text, _ = await self._call(self._ctx())
+                self.assertIn(f"deliverable: {needle}", text)
+
+    async def test_d2_subagent_and_side_chats_never_claim_yes(self) -> None:
+        """D2 回归：子会话 / 侧聊一律 no，哪怕入站解析器能解析它。"""
+        for extra in (
+            {"parent_session_id": "a2a-root"},
+            {"root_session_id": "a2a-root"},
+            {"source": "subagent"},
+            {"group_id": "subagents"},
+        ):
+            with self.subTest(extra=extra):
+                service = _StubService(chat=_top_chat(**extra))
+                self._patch_surface(
+                    _serving_state(serving=_StubRegistry({self.AGENT: service}))
+                )
+                text, _ = await self._call(self._ctx())
+                self.assertIn(
+                    "deliverable: no (not a top-level conversation)", text
+                )
+
+    async def test_real_chatspec_top_fork_subagent_cron(self) -> None:
+        """用**真实 ChatSpec** 回归：top→yes、fork→yes、subagent→no、cron→yes。
+
+        turn fork 只用 ``parent_chat_id`` 记血统，是正常 console chat、入站能
+        解析能投递——**不得**判成 non-top-level（DSH 复审 PR #7 指出的假阴性）。
+        """
+        from qwenpaw.app.chats.models import ChatSpec, SessionSource
+
+        cases = (
+            ("top", dict(source=SessionSource.chat, group_id="default"), "yes"),
+            (
+                "fork",
+                dict(
+                    source=SessionSource.chat,
+                    group_id="default",
+                    parent_chat_id="chat-parent",
+                ),
+                "yes",
+            ),
+            (
+                "subagent",
+                dict(
+                    source=SessionSource.subagent,
+                    group_id="subagents",
+                    parent_session_id="a2a-root",
+                    root_session_id="a2a-root",
+                ),
+                "no",
+            ),
+            ("cron", dict(source=SessionSource.cron, group_id="cron"), "yes"),
+        )
+        for label, fields, expected in cases:
+            with self.subTest(case=label):
+                chat = ChatSpec(session_id=f"sess-{label}", user_id="u", **fields)
+                service = _StubService(chat=chat)
+                self._patch_surface(
+                    _serving_state(serving=_StubRegistry({self.AGENT: service}))
+                )
+                text, _ = await self._call(self._ctx())
+                if expected == "yes":
+                    self.assertIn("deliverable: yes", text)
+                else:
+                    self.assertIn(
+                        "deliverable: no (not a top-level conversation)", text
+                    )
+
+    async def test_chat_record_without_origin_fields_is_unknown(self) -> None:
+        """字段不足以判定顶层 → unknown，不猜。"""
+        service = _StubService(chat=SimpleNamespace(archived_at=None))
+        self._patch_surface(
+            _serving_state(serving=_StubRegistry({self.AGENT: service}))
+        )
+        text, _ = await self._call(self._ctx())
+        self.assertIn("deliverable: unknown", text)
+        self.assertNotIn("deliverable: yes", text)
 
     async def test_no_session_context_is_an_error_without_id_or_deliverable(self) -> None:
         """错误路径：没有 id，也**不输出** deliverable 行（契约 v2 错误路径说明）。"""
-        host = _StubHost(_StubRuntime())
-        text, is_error = await self._call(host, self._ctx(""))
+        text, is_error = await self._call(self._ctx(""))
         self.assertTrue(is_error)
         self.assertIn("No current session context", text)
         self.assertNotIn("deliverable", text)
         self.assertNotIn(self.SESSION, text)
 
-    async def test_deliverable_no_for_unknown_session(self) -> None:
-        """解析不到会话 = 入站 -32040，所以必须是 no。"""
-        host = _StubHost(_StubRuntime(chat_id=None))
-        text, _ = await self._call(host, self._ctx())
-        self.assertIn("deliverable: no (unknown session on this agent)", text)
-
-    async def test_deliverable_no_for_archived_session(self) -> None:
-        """归档会话可见但拒收新入站（-32048），所以必须是 no。"""
-        host = _StubHost(_StubRuntime(chat=SimpleNamespace(archived_at="2026-12-01")))
-        text, _ = await self._call(host, self._ctx())
-        self.assertIn("deliverable: no (session archived)", text)
-
-    async def test_deliverable_no_when_inbound_is_not_ready(self) -> None:
-        """总开关关着 / sidecar 没在监听 / agent 没暴露 → 三种 no。"""
-        for host, needle in (
-            (_StubHost(_StubRuntime(enabled=False)), "inbound service is disabled"),
-            (_StubHost(_StubRuntime(), sidecar=False), "inbound service not listening"),
-            (_StubHost(_StubRuntime(), exposed=False), "this agent is not exposed"),
-        ):
-            with self.subTest(needle=needle):
-                text, _ = await self._call(host, self._ctx())
-                self.assertIn(f"deliverable: no ({needle})", text)
-
-    async def test_deliverable_unknown_never_claims_yes(self) -> None:
-        """判不出来时必须是 unknown，绝不写 yes（契约 v2 第 3 条）。"""
-        for host, needle in (
-            (_StubHost(_StubRuntime(), ready=False),
-             "cannot determine: a2a runtime is not ready"),
-            (_StubHost(_StubRuntime(), sidecar=None),
-             "cannot determine: inbound state unavailable"),
-        ):
-            with self.subTest(needle=needle):
-                text, _ = await self._call(host, self._ctx())
-                self.assertIn(f"deliverable: unknown ({needle})", text)
-                self.assertNotIn("deliverable: yes", text)
-
     async def test_tool_takes_no_parameters(self) -> None:
         """零参数、只读、本地。"""
-        spec = tools_impl.make_a2a_current_session(_StubHost(_StubRuntime()), "📮")
+        spec = tools_impl.make_a2a_current_session(SimpleNamespace(), "📮")
         self.assertEqual(spec.name, "a2a_current_session")
         self.assertEqual(spec.input_schema.get("properties"), {})
         self.assertEqual(spec.input_schema.get("required"), [])

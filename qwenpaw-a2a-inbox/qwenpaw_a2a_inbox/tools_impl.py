@@ -45,8 +45,9 @@ def _result(text: str, *, is_error: bool = False) -> Any:
 
 async def _runtime(host: Any, ctx: Any) -> Any:
     """取当前 agent 的运行时（必要时先装配）。"""
-    # 探测点放在这里：7 个工具都经过它，而它运行在**推理轮 context**里
+    # 探测点放在这里：8 个工具里 7 个经过它，而它运行在**推理轮 context**里
     # （tick 探针在 supervisor context，探不到 run_code 用的那一层）。
+    # ``a2a_current_session`` 刻意**不**经过它：只读判定不该触发懒激活。
     _probe_exec_context_here()
     runtime = await host.runtime_for_ready(getattr(ctx, "workspace_id", "") or "")
     if runtime is None:
@@ -972,63 +973,123 @@ _CURRENT_SESSION_DESCRIPTION = (
 )
 
 
-async def _deliverability(host: Any, ctx: Any, session_id: str) -> tuple[str, str]:
+def _serving_surface() -> Any:
+    """取进程级「正在承载监听的服务面」状态（一个真模块对象）。
+
+    只读；取不到就返回 ``None``——**拿不到只能 unknown，绝不猜成 no**。
+    """
+    try:
+        from plugin import _sidecar_registry
+    except Exception:  # pylint: disable=broad-except
+        return None
+    try:
+        return _sidecar_registry()
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _top_level_state(chat: Any) -> tuple[str, str]:
+    """判定这个 chat 是不是**顶层**会话（契约 v2：只有顶层才可声称可投递）。
+
+    **turn fork 不算非顶层**：fork 出来的 chat 只用 ``parent_chat_id`` 记
+    血统，``source`` / ``group_id`` 继承父会话，是正常 console chat——入站
+    解析器能解析、能正常投递（DSH 复审 PR #7 指出的假阴性）。所以
+    ``parent_chat_id`` **不**作为 non-top-level 标记。
+
+    Returns:
+        ``("yes", "")`` 顶层；``("no", "not a top-level conversation")``
+        子会话 / 侧聊；``("unknown", "cannot determine: ...")`` 判不出来
+        （拿不到记录或字段不足时**不猜**）。
+    """
+    markers = (
+        "parent_session_id",
+        "root_session_id",
+        "source",
+        "group_id",
+    )
+    if not any(hasattr(chat, name) for name in markers):
+        return (
+            "unknown",
+            "cannot determine: chat record lacks session-origin fields",
+        )
+    if (
+        getattr(chat, "parent_session_id", None)
+        or getattr(chat, "root_session_id", None)
+    ):
+        return "no", "not a top-level conversation"
+    source = getattr(chat, "source", None)
+    source_value = getattr(source, "value", source)
+    if str(source_value or "") == "subagent":
+        return "no", "not a top-level conversation"
+    if str(getattr(chat, "group_id", "") or "") == "subagents":
+        return "no", "not a top-level conversation"
+    return "yes", ""
+
+
+async def _deliverability(ctx: Any, session_id: str) -> tuple[str, str]:
     """判定这个 id 现在能不能被对端投进来。
 
-    **判据必须与真实入站同源**（三方契约 v2）：入站服务是否在监听、这个
-    agent 是否登记在 sidecar 上、会话能否解析、是否已归档——全部取自入站
-    实际用的那套对象；**不用** ``sessions/list`` 的可见性（那是 peer 视角
-    的披露面，列不出 ≠ 投不进去）。
+    **判据只取自「正在承载监听的服务面」**（三方契约 v2 + 0.2.1 修复口径）：
+
+    * **监听 / 暴露**：读进程级服务面状态——sidecar 启动时登记的、真正传给
+      ``create_sidecar_app`` 的那个 registry，以及「serve 已开始」的监听位。
+      不读工具绑定的实例（它可能刚构造、尚未激活，字段为空），也不做 TCP
+      connect（端口被别的进程占着也连得通，证明不了是本插件的服务面）。
+    * **会话存在 / 归档**：走**该 serving AgentService** 的
+      ``port._chat_id_for`` 与 chat 归档检查——与 ``server.py`` 入站同入口。
+    * **顶层**：只有确证是顶层会话才给 ``yes``；子会话 / 侧聊一律 ``no``。
+    * **拿不到一律 ``unknown``**，绝不用 ``no`` 冒充。
+
+    本函数**只读**：不调用 ``_runtime``，因此不会触发懒激活 / 实例接管
+    （0.2.0 的 D1 假阴性就出在「判定顺带触发接管」上）。
 
     Args:
-        host: 插件实例（提供 ``runtime_for_ready`` 与 sidecar 状态）。
-        ctx: 工具上下文。
+        ctx: 工具上下文（用 ``workspace_id`` 取 agent，不装配运行时）。
         session_id: 当前会话 id。
 
     Returns:
         ``(state, reason)``：``state`` 取 ``yes`` / ``no`` / ``unknown``；
-        ``reason`` 为空串表示没有附加说明。**判定不了时绝不返回 yes。**
+        ``reason`` 为空串表示没有附加说明。**判不出来绝不返回 yes。**
     """
-    try:
-        runtime = await _runtime(host, ctx)
-    except Exception:  # pylint: disable=broad-except
-        return "unknown", "cannot determine: a2a runtime is not ready"
-
-    server_cfg = getattr(getattr(runtime, "config", None), "server", None)
-    if server_cfg is not None and not getattr(server_cfg, "enabled", False):
-        return "no", "inbound service is disabled"
-    # 宿主不是真插件实例（拿不到 sidecar 状态）时**不许猜**：判不出来就 unknown。
-    if not hasattr(host, "_sidecar_server"):
-        return "unknown", "cannot determine: inbound state unavailable"
-    if getattr(host, "_sidecar_server", None) is None or not getattr(
-        host, "_sidecar_port", None
-    ):
+    state = _serving_surface()
+    if state is None or not getattr(state, "known", False):
+        return "unknown", "cannot determine: no serving surface recorded"
+    if not getattr(state, "listening", False):
         return "no", "inbound service not listening"
+    serving = getattr(state, "serving", None)
+    if serving is None:
+        return "unknown", "cannot determine: serving surface unavailable"
 
-    registry = getattr(host, "_registry", None)
-    if registry is None:
-        return "unknown", "cannot determine: inbound state unavailable"
+    agent_id = str(getattr(ctx, "workspace_id", "") or "")
+    if not agent_id:
+        identity = getattr(ctx, "identity", None)
+        agent_id = str(getattr(identity, "agent_id", "") or "")
+    if not agent_id:
+        return "unknown", "cannot determine: no agent context"
     try:
-        service = registry.get(getattr(runtime, "agent_id", "") or "")
+        service = serving.get(agent_id)
     except Exception:  # pylint: disable=broad-except
-        return "unknown", "cannot determine: inbound state unavailable"
+        return "unknown", "cannot determine: serving surface unavailable"
     if service is None:
         return "no", "this agent is not exposed"
 
-    # 与 server.py 的入站解析同一个函数：解析不到就是 -32040，绝不静默新建。
     try:
-        chat_id = await runtime.port._chat_id_for(session_id)  # noqa: SLF001
+        chat_id = await service.port._chat_id_for(session_id)  # noqa: SLF001
     except Exception:  # pylint: disable=broad-except
         return "unknown", "cannot determine: session lookup failed"
     if chat_id is None:
         return "no", "unknown session on this agent"
     try:
-        chat = await runtime.workspace.chat_manager.get_chat(chat_id)
+        chat = await service.workspace.chat_manager.get_chat(chat_id)
     except Exception:  # pylint: disable=broad-except
         return "unknown", "cannot determine: session lookup failed"
-    # 归档会话可见但拒收新入站（-32048），所以这里必须是 no。
-    if chat is not None and getattr(chat, "archived_at", None) is not None:
+    if chat is None:
+        return "unknown", "cannot determine: chat record unavailable"
+    if getattr(chat, "archived_at", None) is not None:
         return "no", "session archived"
+    top_state, top_reason = _top_level_state(chat)
+    if top_state != "yes":
+        return top_state, top_reason
     return "yes", ""
 
 
@@ -1045,7 +1106,7 @@ def make_a2a_current_session(host: Any, icon: str) -> Any:
                 "conversation turn.",
                 is_error=True,
             )
-        state, reason = await _deliverability(host, ctx, session_id)
+        state, reason = await _deliverability(ctx, session_id)
         deliverable = f"deliverable: {state}"
         if reason:
             deliverable = f"{deliverable} ({reason})"

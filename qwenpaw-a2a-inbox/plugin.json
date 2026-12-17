@@ -4,7 +4,7 @@
     "zh-CN": "A2A 消息盒",
     "en-US": "A2A Inbox"
   },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "general",
   "description": {
     "zh-CN": "a2a-inbox 协作协议：把对端发来的消息落进会话寻址的消息盒子，agent 用工具取正文、显式回复。",

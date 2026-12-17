@@ -266,6 +266,13 @@ def _sidecar_registry() -> Any:
         module.server = None  # type: ignore[attr-defined]
         module.task = None  # type: ignore[attr-defined]
         module.port = None  # type: ignore[attr-defined]
+        #: 真正传给 ``create_sidecar_app`` 的那个 registry 对象——「正在承载
+        #: 监听的服务面」。判定可投递性只读它，不读工具绑定的实例（0.2.1）。
+        module.serving = None  # type: ignore[attr-defined]
+        #: 是否真的在服务（serve 已开始）。bind 成功不算。
+        module.listening = False  # type: ignore[attr-defined]
+        #: 是否有过任何一次 start/stop 记录——没有就只能说 unknown，不许猜 no。
+        module.known = False  # type: ignore[attr-defined]
         sys.modules[_SIDECAR_REGISTRY_KEY] = module
     return module
 
@@ -1043,6 +1050,9 @@ class A2aInboxPlugin:
             registry.server = None
             registry.task = None
             registry.port = None
+            registry.serving = None
+            registry.listening = False
+            registry.known = True
         if server is not None:
             server.should_exit = True
         if task is not None:
@@ -1107,6 +1117,11 @@ class A2aInboxPlugin:
         registry.socket = sock
         registry.server = server
         registry.port = port
+        # 登记**真正承载监听的那个 registry 对象**（create_sidecar_app 收的
+        # 就是它）：可投递性判定读这份模块级状态，而不是工具绑定的实例。
+        registry.serving = self._registry
+        registry.listening = False
+        registry.known = True
 
         for agent_id, runtime in self._runtimes.items():
             write_endpoint(
@@ -1144,6 +1159,9 @@ class A2aInboxPlugin:
         算「正在监听」；服务一停，状态就要跟着变。
         """
         self._sidecar_port = port
+        serving_state = _sidecar_registry()
+        serving_state.listening = True
+        serving_state.known = True
         try:
             await server.serve(sockets=[sock])
         except asyncio.CancelledError:
@@ -1158,6 +1176,9 @@ class A2aInboxPlugin:
                 registry.server = None
                 registry.task = None
                 registry.port = None
+                registry.serving = None
+                registry.listening = False
+                registry.known = True
 
     @staticmethod
     async def _stop_registered_sidecar() -> bool:
@@ -1185,6 +1206,9 @@ class A2aInboxPlugin:
         registry.task = None
         registry.socket = None
         registry.port = None
+        registry.serving = None
+        registry.listening = False
+        registry.known = True
         if server is not None:
             server.should_exit = True
         if task is not None:
