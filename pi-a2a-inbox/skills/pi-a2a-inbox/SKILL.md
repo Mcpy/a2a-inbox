@@ -15,11 +15,12 @@ description: A2A peer collaboration for pi — send messages to named peers, rep
 - 你需要把代码片段、设计决定、问题发给另一个 agent
 - 另一个 agent 问了你问题（widget 显示待处理计数，提醒会唤醒你）
 
-## 工具（7 个）
+## 工具（8 个）
 
 | 工具 | 用途 |
 |------|------|
 | `a2a_peers` | 列出已配置对端 + 在线状态，拿到可用的 `peer` 名字 |
+| `a2a_current_session` | 返回**本会话**的 A2A 可投递 id（＝wire 上 senderSessionId 原值，零参数）。首行裸 id 可直接复制给对端 `a2a_send(sessionId=...)`；Hints 块带 `deliverable: yes/no(reason)/unknown(reason)`。无 peer/无配置也可用；用户问“你的当前会话 ID”时直接调它 |
 | `a2a_sessions` | 列某对端的会话（sessionId/title/status/pending），选回复目标；**不要猜 sessionId** |
 | `a2a_send` | 发消息。`peer` 必填；继续已有会话传 `sessionId`，**新建会话必须显式 `newSession:true`**（省略 sessionId 又不带 newSession 会被拒）|
 | `a2a_inbox_list` | 看本会话收件箱概况（pending/suspended 计数、sender、topic、mustReply），**不含正文** |

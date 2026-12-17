@@ -10,6 +10,7 @@
 - 💬 **Explicit replies** — `a2a_reply` answers an inbox message in the sender's session
 - 📥 **Inbox four-state** — `pending → consuming → done`, plus `suspended` for stuck messages
 - 👥 **Peers + sessions** — `a2a_peers` lists configured peers; `a2a_sessions` lists the sessions you've exchanged with a peer
+- 🪪 **Current session ID** — `a2a_current_session` returns this session's wire-deliverable ID for precise cross-agent targeting
 - 🔔 **Honest wake** — a nudge wakes the agent only on real delivery; at most 3 attempts per batch, then stop or suspend
 
 This is a direct agent-to-agent channel, not human chat or a shared blackboard.
@@ -106,11 +107,12 @@ Config is per-project: `.pi/pi-a2a.json`.
 | `/a2a-setup peers` | List peer rows (token tails, direction) |
 | `/a2a-setup del-peer <name>` | Remove a peer row |
 
-## Tools (7)
+## Tools (8)
 
 | Tool | Description |
 |------|-------------|
 | `a2a_peers` | List configured peers + online status |
+| `a2a_current_session` | This session's ID (exact wire `senderSessionId`); first line bare ID + Hints + `deliverable: yes/no(reason)/unknown(reason)`; works without peers/config |
 | `a2a_sessions` | List a peer's sessions (sessionId/title/status/pending); never guess a sessionId |
 | `a2a_send` | Send. `peer` required; continue with `sessionId`, new session requires explicit `newSession:true` |
 | `a2a_inbox_list` | This session's inbox overview (counts/sender/topic/mustReply), no bodies |
@@ -168,7 +170,7 @@ Counters: `recv/dup/returned/wakeQueued/wakeFail/susp.*/lastInbound/lastClaim/la
 ## Tests
 
 ```bash
-bash scripts/run-v3-tests.sh   # m2 sessions / m10 inbox / m11 envelope / m13 single-writer / m14 wake honesty / m15 crash recovery / m16 newSession ghost regression
+bash scripts/run-v3-tests.sh   # m2 sessions / m10 inbox / m11 envelope / m13 single-writer / m14 wake honesty / m15 crash recovery / m16 newSession ghost regression / m17 current_session contract
 bash scripts/typecheck.sh
 ```
 

@@ -3,6 +3,18 @@
 All notable changes to `@m-cpy/pi-a2a-inbox` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); versions match `package.json`.
 
+## [0.6.0] - 2026-12-17
+
+### Added
+- **`a2a_current_session` tool** (three-party contract v2, agreed with DSH & qwenpaw): zero-argument, read-only, local tool returning THIS session's ID — the exact `senderSessionId` used on the A2A wire (no mapping, no prefix normalization). Output contract: first line = bare ID; blank line; English `Hints:` block with delivery direction (`a2a_send(sessionId=<id>)` / `a2a_reply`), the visibility note (peer's `a2a_sessions` listing does not affect explicit-ID delivery), and an always-present tri-state `deliverable: yes | no (reason) | unknown (reason)` line. Error path: no current session context → explicit error, no ID and no deliverable line.
+- Deliverability is judged **same-source as real inbound delivery**: existence via `worker.getSession` (the exact resolver `receive()` uses, same semantics as wire `-32040`), inbound readiness from engine state, subagent detection via the host's `__piSubagentRuns` registry, side-chat via the `pi-web:side-boundary` branch marker; parent-linked sessions report `unknown`. Never uses `sessions/list` visibility (peer disclosure surface). Only top-level persisted sessions with inbound running claim `yes`.
+- Registered unconditionally at extension load (no peer connection/config required); output carries no tokens, other sessions, or cwd.
+- `m17-current-session-test.mjs`: real-assembly regression (real index.ts tool registration + real SessionManager sessions + real envelope inbound, isolated HOME/PI_CODING_AGENT_DIR/temp ports): error path, bare-ID first line, Hints format, unconfigured availability, deliverable yes proven against real inbound acceptance (and ghost ID rejected -32040), not-persisted/subagent/side-chat/parent-linked states.
+
+### Notes
+- No wire/protocol changes; ID is not a credential — delivery still requires per-peer Bearer. Reply path and session-discovery semantics unchanged.
+- `ENGINE_VERSION` bumped to `0.6.0-r53`.
+
 ## [0.5.2] - 2026-12-17
 
 ### Fixed

@@ -1,5 +1,5 @@
 /**
- * @m-cpy/pi-a2a-inbox 0.5.2 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
+ * @m-cpy/pi-a2a-inbox 0.6.0 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
  * 信封层 envelope.ts（A2A 标准）+ 语义层 inbox.ts（消息盒子四态）+ 本文件（pi 适配）。
  * 回复是 agent 主动调用 a2a_reply 的动作；Task 只是投递回执。
  *
@@ -32,7 +32,7 @@ interface Engine {
 }
 const ENGINE_KEY = Symbol.for("cpy.pi-a2a.engine.v3");
 // 引擎代码版本：inbox/envelope 改动须递增；reload 时若版本不符且空闲→重建引擎（避免旧类实例缺新方法）。
-const ENGINE_VERSION = "0.5.2-r52";
+const ENGINE_VERSION = "0.6.0-r53";
 const engine: Engine = ((globalThis as any)[ENGINE_KEY] ??= {
   config: null, configPath: null, inbox: null, envelope: null,
   instances: new Map(), running: new Set(), watchdog: null, baseDir: process.cwd(),
@@ -222,6 +222,45 @@ export default function (pi: ExtensionAPI) {
       const peers = engine.envelope.getPeers().map(p => ({ peer: p.peerName, online: engine.envelope!.isOnline(p.peerName) }));
       if (!peers.length) return textResult("No peers configured yet. Add a peer's URL and token in the a2a config.");
       return textResult(JSON.stringify(peers, null, 2));
+    },
+  });
+
+  // ── a2a_current_session（三方契约 v2：首行裸 wire 原值 id + Hints 块 + deliverable 三态必带）──
+  pi.registerTool({
+    name: "a2a_current_session", label: "A2A Current Session",
+    description: "Return THIS agent's current session ID — the exact senderSessionId used on the A2A wire. Zero arguments, read-only, local; works without peers or A2A config. Give this ID to another agent's a2a_send(sessionId=...) to deliver into this existing session. First line is the bare ID; a Hints block follows.",
+    parameters: Type.Object({}),
+    async execute(_id, _p, _s, _u, ctx) {
+      const sid = mySessionId;
+      // 错误路径（契约定稿）：拿不到会话上下文 → 明确错误，不输出 id 也不输出 deliverable 行
+      if (!sid) return textResult("No current session context: this tool only works inside a conversation turn.");
+      // deliverability 与真实入站同源：存在性用 worker.getSession（＝receive 的 sessionExists 解析器，与 -32040 同口径）；
+      // 绝不用 sessions/list 可见集（peer 披露面，列不出≠投不进）。非顶层（subagent/侧聊）不声称 yes。
+      let deliverable = "unknown (deliverability not determined)";
+      try {
+        const sm = ctx?.sessionManager ?? myCtx?.sessionManager;
+        const entries = sm?.getEntries?.() ?? [];
+        const header = sm?.getHeader?.();
+        const subRuns = (globalThis as any).__piSubagentRuns as Map<string, any> | undefined;
+        const isSubagent = !!subRuns && (subRuns.has(sid) || [...subRuns.values()].some((r: any) => r?.run?.sessionId === sid));
+        const isSideChat = entries.some((e: any) => e?.type === "custom" && e?.customType === "pi-web:side-boundary");
+        if (!(await getSession(sid))) deliverable = "no (session not persisted)";
+        else if (isSubagent) deliverable = "no (subagent session)";
+        else if (isSideChat) deliverable = "no (side chat session)";
+        else if (header?.parentSession) deliverable = "unknown (parent-linked session; top-level not confirmed)";
+        else if (!engine.config) deliverable = "no (a2a not configured)";
+        else if (!engine.envelope) deliverable = "unknown (a2a engine starting)";
+        else deliverable = "yes"; // 顶层已落盘 + 入站在跑（端口所有者或 client-only 但所有者存活）
+      } catch { deliverable = "unknown (deliverability check failed)"; }
+      const text = [
+        sid,
+        "",
+        "Hints:",
+        `- Peers deliver here with a2a_send(sessionId=${sid}); to answer a message already in your box, use a2a_reply.`,
+        "- Whether the peer's a2a_sessions lists this session does not affect explicit sessionId delivery; send by id directly.",
+        `deliverable: ${deliverable}`,
+      ].join("\n");
+      return textResult(text, { sessionId: sid, deliverable });
     },
   });
 
