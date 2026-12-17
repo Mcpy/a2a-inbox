@@ -3,6 +3,20 @@
 All notable changes to `@m-cpy/pi-a2a-inbox` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); versions match `package.json`.
 
+## [0.6.1] - 2026-12-17
+
+### Fixed
+- **Cross-session tool binding contamination** (found during 0.6.0 live verification): pi's extension loader shares the module factory cache across sessions with the same cwd + generation (`extensions/loader.js` `extensionCache`), so module-level session bindings (`mySessionId`/`myCtx`/widget state) were overwritten by the second same-cwd session's `session_start` — the first session's box tools then read the wrong session's box (observed live: main session tools read a verification session's empty box while the port owner held the real message). All per-session bindings now live in the `default()` call closure (one per session); the process-level engine singleton is unchanged. Single-active-session deployments were unaffected.
+
+### Changed
+- `a2a_current_session` deliverable line now uses the `- deliverable: …` bullet form, aligning with the merged DSH (PR #3) and qwenpaw (PR #5) implementations (pi 0.6.0 was the minority bare-line form; contract v2 does not pin the bullet, majority format wins for cross-implementation parsing).
+
+### Added
+- `m18-multi-session-binding-test.mjs`: reproduces the loader factory-cache behavior (one module instance, two `default()` calls, two real persisted sessions, real envelope inbound) — each session's tools must read its own box and return its own id; fetch isolation asserted both ways.
+
+### Notes
+- `ENGINE_VERSION` bumped to `0.6.1-r54`.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

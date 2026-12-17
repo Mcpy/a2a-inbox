@@ -1,10 +1,10 @@
 /**
- * @m-cpy/pi-a2a-inbox 0.6.0 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
+ * @m-cpy/pi-a2a-inbox 0.6.1 — a2a-inbox/v1（PROTOCOL-v3-inbox）。
  * 信封层 envelope.ts（A2A 标准）+ 语义层 inbox.ts（消息盒子四态）+ 本文件（pi 适配）。
  * 回复是 agent 主动调用 a2a_reply 的动作；Task 只是投递回执。
  *
  * 进程级引擎（globalThis 单例）：HTTP/inbox/peer 表全进程唯一。
- * 每会话模块实例：mySessionId/myPi 绑定本会话；7 个工具操作本会话的盒子。
+ * 每会话绑定在 default() 调用闭包内（loader 对同 cwd+同 generation 共享模块工厂，模块级变量会串会话）；8 个工具操作本会话的盒子。
  * 单写者：端口所有者运行 inbox，bind 失败降级纯客户端（envelope.clientOnly）。
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -32,41 +32,11 @@ interface Engine {
 }
 const ENGINE_KEY = Symbol.for("cpy.pi-a2a.engine.v3");
 // 引擎代码版本：inbox/envelope 改动须递增；reload 时若版本不符且空闲→重建引擎（避免旧类实例缺新方法）。
-const ENGINE_VERSION = "0.6.0-r53";
+const ENGINE_VERSION = "0.6.1-r54";
 const engine: Engine = ((globalThis as any)[ENGINE_KEY] ??= {
   config: null, configPath: null, inbox: null, envelope: null,
   instances: new Map(), running: new Set(), watchdog: null, baseDir: process.cwd(),
 });
-
-// ── 每会话模块实例（pi-web 每会话独立加载模块）──
-let mySessionId: string | null = null;
-let myPi: ExtensionAPI | null = null;
-let myCtx: any = null;
-let widgetTimer: NodeJS.Timeout | null = null;
-
-/** 最小 widget：在线 peer + 本会话盒子待处理/挂起计数。 */
-function redrawWidget(): void {
-  const ctx = myCtx;
-  try {
-    if (!ctx?.hasUI) return;
-    ctx.ui.setWidget("pi-a2a", (_tui: any, theme: any) => ({
-      render(_width: number) {
-        if (!engine.config) return [theme.fg("muted", "📨 pi-a2a 未配置")];
-        const env = engine.envelope;
-        const peers = (env?.getPeers() ?? []).filter(p => p.peerName !== engine.config!.peerName);
-        const online = peers.filter(p => env!.isOnline(p.peerName)).map(p => p.peerName);
-        const peerTxt = online.length ? online.join(" ") : "（无在线 peer）";
-        let boxTxt = "";
-        if (mySessionId) {
-          const r = widgetCounts;
-          boxTxt = ` · 盒 ${r.pendingTotal} 待处理${r.suspendedTotal ? ` / ${r.suspendedTotal} 挂起` : ""}`;
-        }
-        const co = env?.clientOnly ? " [client-only]" : "";
-        return [theme.fg("accent", `📨 a2a${co} `) + theme.fg("muted", peerTxt + boxTxt)];
-      },
-    }));
-  } catch { /* UI 不可用忽略 */ }
-}
 
 const log = (...a: unknown[]) => console.log("[pi-a2a]", ...a);
 function textResult(text: string, details: Record<string, unknown> = {}) {
@@ -82,14 +52,6 @@ async function mbOp(method: string, params: any, local: () => any): Promise<any>
   if (engine.envelope?.clientOnly) return engine.envelope.callLocalInbox(method, params);
   return local();
 }
-let widgetCounts = { pendingTotal: 0, suspendedTotal: 0 };
-async function refreshWidgetCounts(): Promise<void> {
-  if (mySessionId && (engine.inbox || engine.envelope?.clientOnly)) {
-    try { widgetCounts = (await mbOp("inbox/counts", { sessionId: mySessionId }, () => engine.inbox!.boxCounts(mySessionId!))) ?? widgetCounts; } catch { /* ignore */ }
-  }
-  redrawWidget();
-}
-
 // ── pi-web wake（未加载会话：认证 + prompt 实例化并投递提醒）──
 async function piWebWake(sessionId: string, text: string): Promise<boolean> {
   const pw = process.env.PI_WEB_PASSWORD;
@@ -164,6 +126,46 @@ async function restartEngine(ctx?: any): Promise<void> {
 
 // ── 扩展入口 ──
 export default function (pi: ExtensionAPI) {
+  // ── 每会话绑定（闭包级，2026-12-17 串盒修复）──
+  // pi 宿主 loader 对同 cwd+同 generation 的会话共享模块工厂缓存（extensions/loader.js extensionCache），
+  // 模块级变量会被第二个同 cwd 会话的 session_start 覆盖 → 工具串盒（实测：验证会话建后主会话读到其空盒）。
+  // 会话绑定必须在每次 default() 调用的闭包内；引擎单例保持进程级。
+  let mySessionId: string | null = null;
+  let myPi: ExtensionAPI | null = null;
+  let myCtx: any = null;
+  let widgetTimer: NodeJS.Timeout | null = null;
+  let widgetCounts = { pendingTotal: 0, suspendedTotal: 0 };
+
+  /** 最小 widget：在线 peer + 本会话盒子待处理/挂起计数。 */
+  function redrawWidget(): void {
+    const ctx = myCtx;
+    try {
+      if (!ctx?.hasUI) return;
+      ctx.ui.setWidget("pi-a2a", (_tui: any, theme: any) => ({
+        render(_width: number) {
+          if (!engine.config) return [theme.fg("muted", "📨 pi-a2a 未配置")];
+          const env = engine.envelope;
+          const peers = (env?.getPeers() ?? []).filter(p => p.peerName !== engine.config!.peerName);
+          const online = peers.filter(p => env!.isOnline(p.peerName)).map(p => p.peerName);
+          const peerTxt = online.length ? online.join(" ") : "（无在线 peer）";
+          let boxTxt = "";
+          if (mySessionId) {
+            const r = widgetCounts;
+            boxTxt = ` · 盒 ${r.pendingTotal} 待处理${r.suspendedTotal ? ` / ${r.suspendedTotal} 挂起` : ""}`;
+          }
+          const co = env?.clientOnly ? " [client-only]" : "";
+          return [theme.fg("accent", `📨 a2a${co} `) + theme.fg("muted", peerTxt + boxTxt)];
+        },
+      }));
+    } catch { /* UI 不可用忽略 */ }
+  }
+  async function refreshWidgetCounts(): Promise<void> {
+    if (mySessionId && (engine.inbox || engine.envelope?.clientOnly)) {
+      try { widgetCounts = (await mbOp("inbox/counts", { sessionId: mySessionId }, () => engine.inbox!.boxCounts(mySessionId!))) ?? widgetCounts; } catch { /* ignore */ }
+    }
+    redrawWidget();
+  }
+
   if (!engine.envelope) void startEngine();
   else if (engine.version !== ENGINE_VERSION && engine.running.size === 0) void restartEngine(); // reload 加载新 inbox/envelope
 
@@ -258,7 +260,7 @@ export default function (pi: ExtensionAPI) {
         "Hints:",
         `- Peers deliver here with a2a_send(sessionId=${sid}); to answer a message already in your box, use a2a_reply.`,
         "- Whether the peer's a2a_sessions lists this session does not affect explicit sessionId delivery; send by id directly.",
-        `deliverable: ${deliverable}`,
+        `- deliverable: ${deliverable}`,
       ].join("\n");
       return textResult(text, { sessionId: sid, deliverable });
     },

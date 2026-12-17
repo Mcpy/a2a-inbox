@@ -60,8 +60,8 @@ check("首行＝裸 wire 原值 id（getSessionId 同源）", L[0] === sid1, `L0
 check("第二行空行 + 第三行 Hints:", L[1] === "" && L[2] === "Hints:");
 check("Hints 含投递方向（a2a_send(sessionId=<id>) / a2a_reply）", r2.includes(`a2a_send(sessionId=${sid1})`) && r2.includes("a2a_reply"));
 check("Hints 含可见集说明（a2a_sessions 列不出不影响投递）", r2.includes("a2a_sessions") && /does not affect explicit sessionId delivery/.test(r2));
-check("未配置→deliverable: no (a2a not configured)", /^deliverable: no \(a2a not configured\)$/m.test(r2), r2);
-check("deliverable 行三态格式", /^deliverable: (yes|no \([^)]+\)|unknown \([^)]+\))$/m.test(r2));
+check("未配置→deliverable: no (a2a not configured)", /^- deliverable: no \(a2a not configured\)$/m.test(r2), r2);
+check("deliverable 行三态格式", /^- deliverable: (yes|no \([^)]+\)|unknown \([^)]+\))$/m.test(r2));
 check("输出不含 token/cwd/其他会话", !r2.includes(ws) && !/bearer|token/i.test(r2));
 
 // ── ③ 真实配置 + 真实 envelope 入站在跑 → yes，且与真实入站同源 ──
@@ -71,7 +71,7 @@ await fireStart(sm1); // session_start → startEngine(ctx) 真实装配
 const engine = globalThis[Symbol.for("cpy.pi-a2a.engine.v3")];
 check("真实引擎已起（临时端口）", !!engine.envelope && engine.envelope.getListenPort() > 0);
 const r3 = textOf(await callTool(sm1));
-check("入站在跑→deliverable: yes", /^deliverable: yes$/m.test(r3), r3);
+check("入站在跑→deliverable: yes", /^- deliverable: yes$/m.test(r3), r3);
 const port = engine.envelope.getListenPort();
 const rpc = (method, params, token = "t-secret") => fetch(`http://127.0.0.1:${port}/rpc`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(r => r.json());
 const send = (ctxId, mid) => rpc("SendMessage", { message: { messageId: mid, role: "ROLE_USER", contextId: ctxId, parts: [{ kind: "text", text: "m17 probe" }], metadata: { [EXT_URI]: { senderSessionId: "peer-s", topic: "m17", mustReply: false } } } });
@@ -86,14 +86,14 @@ check("同源佐证：幽灵 id 真实入站拒 -32040", bad.error?.code === -32
 const sm2 = SessionManager.inMemory(ws);
 await fireStart(sm2);
 const r4 = textOf(await callTool(sm2));
-check("未落盘→no (session not persisted)", /^deliverable: no \(session not persisted\)$/m.test(r4), r4);
+check("未落盘→no (session not persisted)", /^- deliverable: no \(session not persisted\)$/m.test(r4), r4);
 check("未落盘仍首行返回 id（错误路径才不给 id）", r4.split("\n")[0] === sm2.getSessionId());
 
 // ── ⑤ subagent（宿主 __piSubagentRuns 注册表）→ no ──
 await fireStart(sm1);
 globalThis.__piSubagentRuns = new Map([[sid1, { run: { sessionId: sid1, parentSessionId: "p" } }]]);
 const r5 = textOf(await callTool(sm1));
-check("subagent→no (subagent session)", /^deliverable: no \(subagent session\)$/m.test(r5), r5);
+check("subagent→no (subagent session)", /^- deliverable: no \(subagent session\)$/m.test(r5), r5);
 delete globalThis.__piSubagentRuns;
 
 // ── ⑥ parent-linked（fork/未知父会话）→ unknown，不声称 yes ──
@@ -101,13 +101,13 @@ const sm4 = SessionManager.create(sessCwd, undefined, { parentSession: path.join
 sm4.appendMessage({ role: "user", content: "m17 fork", timestamp: Date.now() });
 await fireStart(sm4);
 const r6 = textOf(await callTool(sm4));
-check("parent-linked→unknown (parent-linked session…)", /^deliverable: unknown \(parent-linked session; top-level not confirmed\)$/m.test(r6), r6);
+check("parent-linked→unknown (parent-linked session…)", /^- deliverable: unknown \(parent-linked session; top-level not confirmed\)$/m.test(r6), r6);
 
 // ── ⑦ 侧聊（pi-web:side-boundary 分支标记）→ no ──
 sm1.appendCustomEntry("pi-web:side-boundary", { version: 1, parentSessionId: "p", createdAt: new Date().toISOString() });
 await fireStart(sm1);
 const r7 = textOf(await callTool(sm1));
-check("侧聊→no (side chat session)", /^deliverable: no \(side chat session\)$/m.test(r7), r7);
+check("侧聊→no (side chat session)", /^- deliverable: no \(side chat session\)$/m.test(r7), r7);
 
 // ── 清理 ──
 if (engine.watchdog) clearInterval(engine.watchdog);
