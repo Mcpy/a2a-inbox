@@ -11,7 +11,16 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots';
+// DSH 0.2.3-alpha.3 moved the pure client core out of the package root (the
+// root is now the host-side no-op plugin body and `/client` is the browser
+// bundle). Keep this smoke test runnable across the supported 0.2.3/0.3.0
+// matrix by falling back to the exported TypeScript client entry.
+const slotsRoot = await import('@deepseek-ai/dsh-client-ui-slots');
+let SlotCore = slotsRoot.SlotCore;
+if (typeof SlotCore !== 'function') {
+  const slotsClient = await import('@deepseek-ai/dsh-client-ui-slots/src/client/index.ts');
+  SlotCore = slotsClient.SlotCore;
+}
 
 const require = createRequire(import.meta.url);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));

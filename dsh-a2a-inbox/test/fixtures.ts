@@ -145,15 +145,16 @@ export function makeFakeTools() {
 
 /** Minimal fake DSH `webServer` service recording route registrations. */
 export function makeFakeWebServer() {
-  const routes: Array<{ kind?: 'exact' | 'prefix'; path: string; handler: (req: unknown, res: unknown) => void | Promise<void> }> = [];
+  const routes: Array<{ kind?: 'exact' | 'prefix'; path: string; auth?: string; handler: (req: unknown, res: unknown) => void | Promise<void> }> = [];
   return {
     routes,
     register(route: {
       kind: 'exact' | 'prefix';
       path: string;
+      auth?: 'anonymous' | 'required' | 'deny';
       handler: (req: unknown, res: unknown) => void | Promise<void>;
     }) {
-      routes.push({ kind: route.kind, path: route.path, handler: route.handler });
+      routes.push({ kind: route.kind, path: route.path, auth: route.auth, handler: route.handler });
       return () => {
         const i = routes.findIndex((r) => r.path === route.path && r.kind === route.kind);
         if (i >= 0) routes.splice(i, 1);

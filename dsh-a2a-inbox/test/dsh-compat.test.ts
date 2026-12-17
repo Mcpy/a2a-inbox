@@ -6,6 +6,7 @@ import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import WebServer from '@deepseek-ai/dsh-host-webserver';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import semver from 'semver';
 import { apply, inferBaseUrl, webServerBaseUrl } from '../src/index.js';
 import { registerAgentTools } from '../src/outbound.js';
@@ -23,11 +24,24 @@ test('every supported prerelease satisfies npm peers and the DSH includePrerelea
       assert.ok(semver.satisfies(version, range as string, { includePrerelease: true }), `${name}: DSH rejected ${version}`);
     }
   }
-  // Fork delta: DSH peer ranges widen to `<0.4.0`, so the 0.2.2 / 0.2.3 / 0.3.0 prereleases are supported.
-  for (const version of ['0.1.7-rc.1', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
+  // Host route admission arrived in the 0.2.3 line; tests and peer ranges
+  // start at alpha.3, where the tool/slot APIs this suite uses are present too.
+  // Hosts before that are excluded because they ignore route.auth.
+  for (const version of ['0.1.7-rc.1', '0.2.2-rc.5', '0.2.3-alpha.2', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
     for (const [, range] of dshPeers) {
       assert.equal(semver.satisfies(version, range as string, { includePrerelease: true }), false, version);
     }
+  }
+});
+
+test('declares the DSH engines gate that excludes route-auth-incapable hosts', () => {
+  const range = (manifest.engines as Record<string, string> | undefined)?.dsh;
+  assert.equal(typeof range, 'string', 'package.json engines.dsh is required');
+  for (const version of versions) {
+    assert.ok(semver.satisfies(version, range as string, { includePrerelease: true }), `engines.dsh rejected ${version}`);
+  }
+  for (const version of ['0.1.7-rc.1', '0.2.2-rc.5', '0.2.3-alpha.2', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
+    assert.equal(semver.satisfies(version, range as string, { includePrerelease: true }), false, version);
   }
 });
 
@@ -58,9 +72,19 @@ test('real DSH WebServer serves the built-in A2A routes and removes them on unlo
   const ctx = new Context();
   const fiber = ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 });
   let pluginCtx: ReturnType<typeof makeFakeCtx> | undefined;
+  let disposeAuthorize: (() => void) | undefined;
   try {
     await fiber.await();
     const web = ctx.get('webServer')!;
+    // Stand in for the DSH connection row's webserver/authorize listener. The
+    // dashboard route declares auth: required, so the host must see a live
+    // Peer before the handler runs.
+    let authorized = false;
+    disposeAuthorize = ctx.on('webserver/authorize', (_request, policy) => {
+      if (policy === 'anonymous') return undefined;
+      if (!authorized) return { kind: 'deny', status: 401 };
+      return { kind: 'allow', peer: { signal: new AbortController().signal } as never };
+    });
     pluginCtx = makeFakeCtx({ webServer: web });
     apply(pluginCtx as never, {
       mode: 'server',
@@ -78,6 +102,8 @@ test('real DSH WebServer serves the built-in A2A routes and removes them on unlo
         res.on('end', () => resolve(res.statusCode));
       }).on('error', reject);
     });
+    assert.equal(await dashboardStatus('http://[::1]:3080'), 401, 'the dashboard route requires a live DSH Peer');
+    authorized = true;
     assert.equal(await dashboardStatus('http://[::1]:3080'), 200, 'IPv6 loopback can access its dashboard');
     assert.equal(await dashboardStatus('https://untrusted.example'), 403);
     assert.equal(await dashboardStatus('', 'untrusted@localhost'), 403);
@@ -97,6 +123,7 @@ test('real DSH WebServer serves the built-in A2A routes and removes them on unlo
     await removed.text();
     assert.equal(removed.status, 404);
   } finally {
+    disposeAuthorize?.();
     pluginCtx?.disposeEffects();
     await fiber.dispose();
   }
@@ -108,24 +135,28 @@ test('real DSH ToolRuntime accepts, executes and disposes outbound A2A tools', a
   // output validation, execution pipeline and scopes are the real DSH code.
   const ctx = new Context().extend({ systemPrompt: { tools: () => () => {} } });
   const tools = new ToolRuntime(ctx);
+  const disposeRoot = tools.setRoot(new NativeToolRegistry('compat-test'));
   let registered: Awaited<ReturnType<typeof registerAgentTools>> = [];
   try {
     registered = await registerAgentTools(tools, { name: 'compat', agentCardUrl: `http://127.0.0.1:${mock.port}` });
     // v3: one aggregate registration installs the peer-facing tool set.
     assert.equal(registered.length, 1);
-    const names = tools.schemas().map((schema) => schema.name);
+    const names = tools.getAll().map((tool) => tool.name);
     for (const expected of ['a2a_peers', 'a2a_send', 'a2a_sessions']) {
       assert.ok(names.includes(expected), expected);
     }
-    const result = await tools.execute({
-      callId: 'compat-call', name: 'a2a_peers', arguments: {}, signal: new AbortController().signal,
+    const batch = await tools.execute({
+      calls: [{ type: 'tool-call', id: 'compat-call', name: 'a2a_peers', arguments: '{}' }],
+      signal: new AbortController().signal,
     } as never);
-    assert.equal(result.isError, false);
-    assert.ok(result.content.some((block) => block.type === 'text' && block.text.includes('compat')));
+    const result = batch.results.find((entry) => entry.callId === 'compat-call')?.result;
+    assert.equal(result?.isError, false);
+    assert.ok(result?.content.some((block) => block.type === 'text' && block.text.includes('compat')));
     registered.forEach((tool) => tool.dispose());
-    assert.equal(tools.schemas().some((schema) => schema.name === 'a2a_peers'), false);
+    assert.equal(tools.getAll().some((tool) => tool.name === 'a2a_peers'), false);
   } finally {
     registered.forEach((tool) => tool.dispose());
+    disposeRoot();
     await new Promise<void>((resolve, reject) => mock.server.close((err) => err ? reject(err) : resolve()));
   }
 });

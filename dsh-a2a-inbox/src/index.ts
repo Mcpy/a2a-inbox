@@ -145,6 +145,8 @@ export interface WebServerService {
   register(route: {
     kind: 'exact' | 'prefix';
     path: string;
+    /** DSH >=0.2.3-alpha.3 per-route admission policy; unset defaults to required. */
+    auth?: 'anonymous' | 'required' | 'deny';
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
   }): () => void;
 }
@@ -369,6 +371,9 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
       apiRoute = ctx.webServer.register({
         kind: 'prefix',
         path: DEFAULT_API_PATH,
+        // Settings-panel API: only a caller with a live DSH Peer (the
+        // authenticated browser session) may read or change the dashboard.
+        auth: 'required',
         handler: async (req, res) => {
           if (!trustedDashboardHost(req, dashboardHosts)) {
             res.writeHead(403, { 'content-type': 'text/plain' });
@@ -1355,10 +1360,11 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
             webServer.register({
               kind: 'exact',
               path: '/.well-known/agent-card.json',
-              // DSH ≥0.2.3 gates routes by default; A2A auth rides the Bearer
-              // header inside the plugin, so the protocol routes are anonymous
-              // at the host layer (older hosts ignore the extra field).
-              ...({ auth: 'anonymous' } as object),
+              // DSH >=0.2.3-alpha.3 gates routes by default (the package requires that
+              // range via engines.dsh). A2A auth rides the Bearer header inside
+              // the plugin, so the protocol routes are explicitly anonymous at
+              // the host layer and the route owner authenticates its callers.
+              auth: 'anonymous',
               handler: async (req: IncomingMessage, res: ServerResponse) => {
                 if (req.method === 'OPTIONS') {
                   res.writeHead(204, cors(req));
@@ -1375,7 +1381,10 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
             webServer.register({
               kind: 'prefix',
               path: server.endpointPath,
-              ...({ auth: 'anonymous' } as object),
+              // Same self-authenticated protocol surface as the AgentCard: the
+              // host admits the route as anonymous and this plugin validates
+              // the per-peer Bearer token for every request.
+              auth: 'anonymous',
               handler: async (req: IncomingMessage, res: ServerResponse) => {
                 const ch = cors(req);
                 // Answer the CORS preflight before any routing — a browser sends

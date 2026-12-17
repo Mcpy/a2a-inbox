@@ -105,6 +105,8 @@ export interface WebServerService {
     register(route: {
         kind: 'exact' | 'prefix';
         path: string;
+        /** DSH >=0.2.3-alpha.3 per-route admission policy; unset defaults to required. */
+        auth?: 'anonymous' | 'required' | 'deny';
         handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
     }): () => void;
 }
