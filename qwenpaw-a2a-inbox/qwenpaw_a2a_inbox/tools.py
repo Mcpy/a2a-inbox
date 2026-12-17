@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""七个 ``a2a_*`` 工具 —— agent 看到的协作面。
+"""八个 ``a2a_*`` 工具 —— agent 看到的协作面。
 
 文案规则（``TOOLS-v3-prompts.md`` §0）：
 
@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Any
 
 from .tools_impl import (
+    make_a2a_current_session,
     make_a2a_inbox_drop,
     make_a2a_inbox_fetch,
     make_a2a_inbox_list,
@@ -34,7 +35,7 @@ ICON = "📨"
 
 
 def build_tool_specs(host: Any) -> list[Any]:
-    """构造七个工具的规格。
+    """构造八个工具的规格。
 
     Args:
         host: 提供 ``runtime_for(agent_id)`` 的宿主对象。
@@ -50,6 +51,7 @@ def build_tool_specs(host: Any) -> list[Any]:
         make_a2a_inbox_fetch(host, ICON),
         make_a2a_reply(host, ICON),
         make_a2a_inbox_drop(host, ICON),
+        make_a2a_current_session(host, ICON),
     ]
 
 

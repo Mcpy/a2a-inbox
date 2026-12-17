@@ -22,7 +22,7 @@ qwenpaw-a2a-inbox/
 │   ├── port.py              L3 宿主适配：忙闲、唤醒、轮末结算
 │   ├── config.py            配置：分层（部署级 / agent 级）
 │   ├── api.py               管理 API：配置读写、运行状态
-│   └── tools*.py            七个 a2a_* 工具（文案一律英文）
+│   └── tools*.py            八个 a2a_* 工具（文案一律英文）
 └── tests/                   离线验收测试
 ```
 
@@ -175,7 +175,7 @@ agent 级配置（每个 agent 一份，键同名）：
 
 两端都从卡片的 `supportedInterfaces[].url` 取 JSON-RPC 端点，**不需要改代码**。
 
-## 七个工具
+## 八个工具
 
 | 工具 | 作用 |
 |---|---|
@@ -186,6 +186,7 @@ agent 级配置（每个 agent 一份，键同名）：
 | `a2a_inbox_fetch` | 取正文（消费，必回的要回） |
 | `a2a_reply` | 回某一条（**默认不再要求回复**） |
 | `a2a_inbox_drop` | 丢弃挂起消息 |
+| `a2a_current_session` | 我当前会话的 id（给别人精准投递用，零参数只读） |
 
 工具层文案一律英文（协议 `TOOLS-v3-prompts.md` §0.6）；唯一的中文是**提醒文案**
 ——那是会话里给人看的话，按 `language` 本地化。
@@ -256,11 +257,12 @@ curl -X POST "$QWENPAW_RUNTIME_API_URL/api/plugins/install" \
 1. **开服务**：设置页勾「启用对外服务」并填**对外广告地址**（对端能访问到的
    地址，含端口）。保存后 sidecar 立即重启，不必重启 runtime。
 2. **开工具**：插件工具默认是关的（QwenPaw 的安全默认）。在「工作区 → 工具」
-   里勾选七个 `a2a_*`，或者：
+   里勾选八个 `a2a_*`，或者：
 
    ```bash
    for t in a2a_peers a2a_sessions a2a_send a2a_inbox_list \
-            a2a_inbox_fetch a2a_reply a2a_inbox_drop; do
+            a2a_inbox_fetch a2a_reply a2a_inbox_drop \
+            a2a_current_session; do
      curl -X PATCH -H "x-qwenpaw-runtime-token: $QWENPAW_RUNTIME_INTERNAL_TOKEN" \
        "$QWENPAW_RUNTIME_API_URL/api/tools/$t/toggle"
    done

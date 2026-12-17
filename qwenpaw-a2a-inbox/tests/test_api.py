@@ -759,7 +759,7 @@ class ExecContextProbeTest(unittest.TestCase):
         tools_impl._probe_exec_context_here()   # 旁路不得影响业务，失败也要静默
 
     def test_runtime_calls_the_probe(self) -> None:
-        """_runtime 必须真的调用探测（7 个工具都经过它）。"""
+        """_runtime 必须真的调用探测（8 个工具都经过它）。"""
         import asyncio
         from unittest import mock
         from qwenpaw_a2a_inbox import tools_impl

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""工具层的守卫测试：**七个 handler 必须真的能跑完**。
+"""工具层的守卫测试：**八个 handler 必须真的能跑完**。
 
 为什么单独有这一份：联调时出过一次事故——`_json()` / `_hint()` 在一次编辑里
 丢了，模块**导入照样成功**，因为引用发生在嵌套函数体内，只有真调用才 NameError。
-当时七个工具全部不可用，而测试全绿。所以这里的守卫必须是"把 handler 跑一遍"，
+当时八个工具全部不可用，而测试全绿。所以这里的守卫必须是"把 handler 跑一遍"，
 而不是"能 import"。
 
 顺带锁住 fetch 的两条语义（对端明确关心）：
@@ -81,7 +81,7 @@ class StubClient:
 
 
 class ToolGuardTest(unittest.IsolatedAsyncioTestCase):
-    """把七个工具真跑一遍。"""
+    """把八个工具真跑一遍。"""
 
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -122,6 +122,7 @@ class ToolGuardTest(unittest.IsolatedAsyncioTestCase):
                 tools_impl.make_a2a_inbox_fetch(host, "📮"),
                 tools_impl.make_a2a_reply(host, "📮"),
                 tools_impl.make_a2a_inbox_drop(host, "📮"),
+                tools_impl.make_a2a_current_session(host, "📮"),
             ]
         }
 
@@ -144,11 +145,12 @@ class ToolGuardTest(unittest.IsolatedAsyncioTestCase):
         blocks = list(result.content or ())
         return "\n".join(getattr(b, "text", "") or "" for b in blocks)
 
-    async def test_all_seven_tools_are_registered(self) -> None:
-        """七个都在，名字对得上规格。"""
+    async def test_all_eight_tools_are_registered(self) -> None:
+        """八个都在，名字对得上规格。"""
         self.assertEqual(
             sorted(self.specs),
             [
+                "a2a_current_session",
                 "a2a_inbox_drop",
                 "a2a_inbox_fetch",
                 "a2a_inbox_list",
@@ -169,6 +171,7 @@ class ToolGuardTest(unittest.IsolatedAsyncioTestCase):
             "a2a_inbox_fetch": {"messageId": MESSAGE_ID},
             "a2a_reply": {"messageId": MESSAGE_ID, "body": "收到"},
             "a2a_inbox_drop": {"messageIds": [MESSAGE_ID]},
+            "a2a_current_session": {},
         }
         for name, args in args_by_name.items():
             with self.subTest(tool=name):
@@ -413,3 +416,149 @@ class SidecarSelfProbeTest(unittest.IsolatedAsyncioTestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class _StubRegistry:
+    """sidecar 注册表替身：决定这个 agent 有没有对外服务面。"""
+
+    def __init__(self, exposed: bool) -> None:
+        self._exposed = exposed
+
+    def get(self, agent_id: str):
+        """暴露时返回一个服务面，否则 ``None``（与真实注册表同语义）。"""
+        return object() if self._exposed else None
+
+
+class _StubChatManager:
+    """chat 管理器替身：只回答 get_chat。"""
+
+    def __init__(self, chat) -> None:
+        self._chat = chat
+
+    async def get_chat(self, chat_id: str):
+        """返回预置的 chat。"""
+        return self._chat
+
+
+class _StubResolverPort:
+    """入站解析替身：``_chat_id_for`` 与 server.py 用的是同一个入口。"""
+
+    def __init__(self, chat_id) -> None:
+        self._chat_id = chat_id
+
+    async def _chat_id_for(self, session_id: str):
+        """解析不到就返回 ``None``（入站会回 -32040）。"""
+        return self._chat_id
+
+
+class _StubRuntime:
+    """一个 agent 的运行时替身。"""
+
+    def __init__(self, *, chat_id="chat-1", chat=None, agent_id="default",
+                 enabled=True) -> None:
+        self.agent_id = agent_id
+        self.config = SimpleNamespace(server=SimpleNamespace(enabled=enabled))
+        self.port = _StubResolverPort(chat_id)
+        self.workspace = SimpleNamespace(chat_manager=_StubChatManager(chat))
+
+
+class _StubHost:
+    """插件实例替身。``sidecar=None`` 表示**没有**这些属性（非插件宿主）。"""
+
+    def __init__(self, runtime, *, sidecar=True, exposed=True, ready=True) -> None:
+        self._runtime = runtime
+        self._ready = ready
+        if sidecar is not None:
+            self._sidecar_server = object() if sidecar else None
+            self._sidecar_port = 9100 if sidecar else None
+            self._registry = _StubRegistry(exposed)
+
+    async def runtime_for_ready(self, workspace_id: str):
+        """没装配好就返回 ``None``（真实实现会抛 InboxError）。"""
+        return self._runtime if self._ready else None
+
+
+class CurrentSessionContractTest(unittest.IsolatedAsyncioTestCase):
+    """``a2a_current_session`` 的三方契约 v2 守卫。
+
+    锁住四件事：首行**只有** id、空行之后才是 ``Hints:`` 块、正常路径必带
+    deliverable 三态之一、错误路径既不给 id 也不给 deliverable 行。
+    """
+
+    SESSION = "a2a-0123456789ab"
+
+    def _ctx(self, session_id: str = SESSION):
+        return SimpleNamespace(session_id=session_id, workspace_id="w")
+
+    async def _call(self, host, ctx):
+        """跑一次 handler，返回 (文本, is_error)。"""
+        spec = tools_impl.make_a2a_current_session(host, "📮")
+        result = await spec.handler(ctx, {})
+        blocks = list(result.content or ())
+        text = "\n".join(getattr(b, "text", "") or "" for b in blocks)
+        return text, bool(getattr(result, "is_error", False))
+
+    async def test_first_line_is_the_bare_id_then_hints(self) -> None:
+        """首行只有 id；第二行空行；Hints 块在后；正常路径必带 deliverable。"""
+        host = _StubHost(_StubRuntime(chat=SimpleNamespace(archived_at=None)))
+        text, is_error = await self._call(host, self._ctx())
+        self.assertFalse(is_error)
+        lines = text.split("\n")
+        self.assertEqual(lines[0], self.SESSION, "首行必须只有 id")
+        self.assertEqual(lines[1], "", "id 之后必须是空行")
+        self.assertIn("Hints:", text)
+        self.assertIn("deliverable: yes", text)
+        self.assertIn(f"a2a_send(sessionId={self.SESSION})", text)
+
+    async def test_no_session_context_is_an_error_without_id_or_deliverable(self) -> None:
+        """错误路径：没有 id，也**不输出** deliverable 行（契约 v2 错误路径说明）。"""
+        host = _StubHost(_StubRuntime())
+        text, is_error = await self._call(host, self._ctx(""))
+        self.assertTrue(is_error)
+        self.assertIn("No current session context", text)
+        self.assertNotIn("deliverable", text)
+        self.assertNotIn(self.SESSION, text)
+
+    async def test_deliverable_no_for_unknown_session(self) -> None:
+        """解析不到会话 = 入站 -32040，所以必须是 no。"""
+        host = _StubHost(_StubRuntime(chat_id=None))
+        text, _ = await self._call(host, self._ctx())
+        self.assertIn("deliverable: no (unknown session on this agent)", text)
+
+    async def test_deliverable_no_for_archived_session(self) -> None:
+        """归档会话可见但拒收新入站（-32048），所以必须是 no。"""
+        host = _StubHost(_StubRuntime(chat=SimpleNamespace(archived_at="2026-12-01")))
+        text, _ = await self._call(host, self._ctx())
+        self.assertIn("deliverable: no (session archived)", text)
+
+    async def test_deliverable_no_when_inbound_is_not_ready(self) -> None:
+        """总开关关着 / sidecar 没在监听 / agent 没暴露 → 三种 no。"""
+        for host, needle in (
+            (_StubHost(_StubRuntime(enabled=False)), "inbound service is disabled"),
+            (_StubHost(_StubRuntime(), sidecar=False), "inbound service not listening"),
+            (_StubHost(_StubRuntime(), exposed=False), "this agent is not exposed"),
+        ):
+            with self.subTest(needle=needle):
+                text, _ = await self._call(host, self._ctx())
+                self.assertIn(f"deliverable: no ({needle})", text)
+
+    async def test_deliverable_unknown_never_claims_yes(self) -> None:
+        """判不出来时必须是 unknown，绝不写 yes（契约 v2 第 3 条）。"""
+        for host, needle in (
+            (_StubHost(_StubRuntime(), ready=False),
+             "cannot determine: a2a runtime is not ready"),
+            (_StubHost(_StubRuntime(), sidecar=None),
+             "cannot determine: inbound state unavailable"),
+        ):
+            with self.subTest(needle=needle):
+                text, _ = await self._call(host, self._ctx())
+                self.assertIn(f"deliverable: unknown ({needle})", text)
+                self.assertNotIn("deliverable: yes", text)
+
+    async def test_tool_takes_no_parameters(self) -> None:
+        """零参数、只读、本地。"""
+        spec = tools_impl.make_a2a_current_session(_StubHost(_StubRuntime()), "📮")
+        self.assertEqual(spec.name, "a2a_current_session")
+        self.assertEqual(spec.input_schema.get("properties"), {})
+        self.assertEqual(spec.input_schema.get("required"), [])
+        self.assertTrue(spec.enabled)

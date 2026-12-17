@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""七个工具的实现。
+"""八个工具的实现。
 
 对照基准是 ``TOOLS-v3-prompts.md``（中文语义基准）。**工具层一律英文**：
 工具名、description、参数说明、返回文案、错误文案都写英文；翻译只换措辞，
@@ -950,6 +950,124 @@ def make_a2a_inbox_drop(host: Any, icon: str) -> Any:
         handler=handler,
         # 默认开启：七个都是协作类工具，agent 不主动调用就没有副作用；
         # 关着的话装完也不能用，等于白装。
+        enabled=True,
+        tool_type="internal",
+        icon=icon,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. a2a_current_session
+# ---------------------------------------------------------------------------
+
+_CURRENT_SESSION_DESCRIPTION = (
+    "Returns the id of the conversation you are in right now, exactly as it "
+    "travels on the A2A wire (senderSessionId). Call it when the user asks "
+    "for the current session id, or when a peer needs an id to deliver into "
+    "this conversation instead of opening a new one.\n"
+    "Do not use it to answer a message already in your box: `a2a_reply` "
+    "routes to the sender's own conversation by itself. It is not a peer's "
+    "conversation id - that is `a2a_send.sessionId`.\n"
+    "Reading it changes nothing: nothing is sent, no state is written."
+)
+
+
+async def _deliverability(host: Any, ctx: Any, session_id: str) -> tuple[str, str]:
+    """判定这个 id 现在能不能被对端投进来。
+
+    **判据必须与真实入站同源**（三方契约 v2）：入站服务是否在监听、这个
+    agent 是否登记在 sidecar 上、会话能否解析、是否已归档——全部取自入站
+    实际用的那套对象；**不用** ``sessions/list`` 的可见性（那是 peer 视角
+    的披露面，列不出 ≠ 投不进去）。
+
+    Args:
+        host: 插件实例（提供 ``runtime_for_ready`` 与 sidecar 状态）。
+        ctx: 工具上下文。
+        session_id: 当前会话 id。
+
+    Returns:
+        ``(state, reason)``：``state`` 取 ``yes`` / ``no`` / ``unknown``；
+        ``reason`` 为空串表示没有附加说明。**判定不了时绝不返回 yes。**
+    """
+    try:
+        runtime = await _runtime(host, ctx)
+    except Exception:  # pylint: disable=broad-except
+        return "unknown", "cannot determine: a2a runtime is not ready"
+
+    server_cfg = getattr(getattr(runtime, "config", None), "server", None)
+    if server_cfg is not None and not getattr(server_cfg, "enabled", False):
+        return "no", "inbound service is disabled"
+    # 宿主不是真插件实例（拿不到 sidecar 状态）时**不许猜**：判不出来就 unknown。
+    if not hasattr(host, "_sidecar_server"):
+        return "unknown", "cannot determine: inbound state unavailable"
+    if getattr(host, "_sidecar_server", None) is None or not getattr(
+        host, "_sidecar_port", None
+    ):
+        return "no", "inbound service not listening"
+
+    registry = getattr(host, "_registry", None)
+    if registry is None:
+        return "unknown", "cannot determine: inbound state unavailable"
+    try:
+        service = registry.get(getattr(runtime, "agent_id", "") or "")
+    except Exception:  # pylint: disable=broad-except
+        return "unknown", "cannot determine: inbound state unavailable"
+    if service is None:
+        return "no", "this agent is not exposed"
+
+    # 与 server.py 的入站解析同一个函数：解析不到就是 -32040，绝不静默新建。
+    try:
+        chat_id = await runtime.port._chat_id_for(session_id)  # noqa: SLF001
+    except Exception:  # pylint: disable=broad-except
+        return "unknown", "cannot determine: session lookup failed"
+    if chat_id is None:
+        return "no", "unknown session on this agent"
+    try:
+        chat = await runtime.workspace.chat_manager.get_chat(chat_id)
+    except Exception:  # pylint: disable=broad-except
+        return "unknown", "cannot determine: session lookup failed"
+    # 归档会话可见但拒收新入站（-32048），所以这里必须是 no。
+    if chat is not None and getattr(chat, "archived_at", None) is not None:
+        return "no", "session archived"
+    return "yes", ""
+
+
+def make_a2a_current_session(host: Any, icon: str) -> Any:
+    """构造 ``a2a_current_session``。"""
+
+    async def handler(ctx: Any, args: dict[str, Any]) -> Any:
+        session_id = str(getattr(ctx, "session_id", "") or "").strip()
+        if not session_id:
+            # 契约 v2 的错误路径：拿不到会话上下文 → 明确报错，**不输出 id，
+            # 也不输出 deliverable 行**（没有 id 可判）。
+            return _result(
+                "No current session context: this tool only works inside a "
+                "conversation turn.",
+                is_error=True,
+            )
+        state, reason = await _deliverability(host, ctx, session_id)
+        deliverable = f"deliverable: {state}"
+        if reason:
+            deliverable = f"{deliverable} ({reason})"
+        hints = [
+            f"Peers deliver here with a2a_send(sessionId={session_id}). To "
+            "answer a message already in your box, use a2a_reply.",
+            "Whether the peer's a2a_sessions lists this conversation does not "
+            "affect delivery: sending by id works even when it is not listed.",
+            deliverable,
+        ]
+        # 第一行**只有 id**（契约 v2）：用户好复制，机器取首行即可。
+        return _result(f"{session_id}\n\n{_hint(hints)}")
+
+    from qwenpaw.plugins.tools import ToolSpec
+
+    return ToolSpec(
+        name="a2a_current_session",
+        description=_CURRENT_SESSION_DESCRIPTION,
+        input_schema=_schema({}, []),
+        handler=handler,
+        # 无条件注册、不依赖 outbound peer（契约 v2 第 4 条）：注册在
+        # register() 里，与其余工具同批。
         enabled=True,
         tool_type="internal",
         icon=icon,
