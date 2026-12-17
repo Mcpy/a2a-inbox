@@ -1,7 +1,7 @@
 {
   "name": "@m-cpy/dsh-a2a-inbox",
   "description": "A2A v1.0 inbox for DeepSeek Harness: peers deliver a message and get an immediate receipt; the agent reads it with a tool and replies explicitly. Interoperates with pi and QwenPaw, so DSH, pi and QwenPaw agents can message each other.",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "keywords": [
     "a2a",
     "agent2agent",

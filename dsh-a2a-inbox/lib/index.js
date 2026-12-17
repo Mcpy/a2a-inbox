@@ -1490,7 +1490,7 @@ var Inbox = class {
 //#region src/outbound.ts
 /** Process-wide peer table: names are the addressing key the model uses. */
 const peers = /* @__PURE__ */ new Map();
-/** Whether the seven tools were already registered in this process. */
+/** Whether the peer-facing and box tools were already registered in this process. */
 let toolsRegistered = false;
 /** Every connected peer, in connection order. */
 function listPeerConnections() {
@@ -1530,13 +1530,69 @@ function describeError(error) {
 }
 /** Local session id of the calling agent, from the tool exec context. */
 function localSessionId(exec) {
-	return exec?.agent?.sessionId ?? exec?.agent?.session?.id;
+	return exec?.agent?.session?.id ?? exec?.agent?.sessionId ?? exec?.agent?.id;
+}
+/** Render a value as the single text block DSH tools return. */
+function toolText(value) {
+	return {
+		schema: { type: "string" },
+		render: (_args, result) => [{
+			type: "text",
+			text: String(result)
+		}]
+	};
+}
+/**
+* Register `a2a_current_session` (once per plugin apply, independent of peer
+* connections and A2A configuration).
+*
+* The output contract is shared across the three implementations:
+*   1. first line = the raw wire `senderSessionId` value, no decoration
+*   2. blank line + `Hints:` block
+*   3. `deliverable: yes|no (reason)|unknown (reason)` on the normal path
+* @param tools - DSH tool registry.
+* @param options - deliverability verdict from the same checks as inbound delivery.
+* @returns the tool's disposer (undefined if the host registry refused it).
+*/
+function registerCurrentSessionTool(tools, options) {
+	const dispose = tools.register?.({
+		name: "a2a_current_session",
+		description: "Return this agent's current session id for A2A delivery: the exact value used as senderSessionId on the wire. Use it when the user asks for the current session id to give to another agent, so the peer can deliver into this existing conversation with a2a_send(sessionId=<id>). Zero arguments, read-only, local; it does not list other sessions or expose credentials. If there is no current session context, it returns a clear error.",
+		parameters: {
+			type: "object",
+			properties: {}
+		},
+		output: toolText(""),
+		async execute(_args, exec) {
+			const session = localSessionId(exec);
+			if (session === void 0) return "No current session context: this tool only works inside a conversation turn.";
+			let verdict;
+			try {
+				verdict = await options.deliverable(session, exec ?? {});
+			} catch {
+				verdict = "unknown (deliverability could not be determined)";
+			}
+			return [
+				session,
+				"",
+				"Hints:",
+				`- Peers deliver here with a2a_send(sessionId=${session}). To answer a message already in your box, use a2a_reply.`,
+				"- Whether the peer's a2a_sessions lists this conversation does not affect delivery: sending by id works even when it is not listed.",
+				`- deliverable: ${verdict}`
+			].join("\n");
+		}
+	});
+	if (typeof dispose !== "function") return void 0;
+	return {
+		name: "a2a_current_session",
+		dispose
+	};
 }
 /**
 * Connect one peer and register the inbox tools (once per process).
 *
 * A second call for another peer only adds that peer to the table: the model
-* always sees the same seven tools and picks the peer by name.
+* always sees the same peer/box tools and picks the peer by name.
 * @param tools - DSH tool registry.
 * @param options - peer address plus this host's inbox.
 * @returns the disposers for whatever this call registered.
@@ -1585,7 +1641,7 @@ async function registerAgentTools(tools, options) {
 	}];
 }
 /**
-* Register the seven tools.
+* Register the peer-facing and box tools.
 * @param tools - DSH tool registry.
 * @param options - local inbox and identity.
 * @returns one disposer per registered tool.
@@ -1602,14 +1658,6 @@ function registerInboxTools(tools, options) {
 			dispose
 		});
 	};
-	/** Render a value as the single text block DSH tools return. */
-	const text = (value) => ({
-		schema: { type: "string" },
-		render: (_args, result) => [{
-			type: "text",
-			text: String(result)
-		}]
-	});
 	add({
 		name: "a2a_peers",
 		description: "List the remote agents (peers) you can message, with their names and connection state.\nUse it when you need a peer name, or to check whether the peer you want is connected.\nIt lists peers only — for the peer's conversations use a2a_sessions.",
@@ -1617,7 +1665,7 @@ function registerInboxTools(tools, options) {
 			type: "object",
 			properties: {}
 		},
-		output: text(""),
+		output: toolText(""),
 		async execute() {
 			const all = listPeerConnections();
 			if (all.length === 0) return "No peer is configured. Add a peer address and token in the a2a settings first.";
@@ -1649,7 +1697,7 @@ function registerInboxTools(tools, options) {
 			},
 			required: ["peer"]
 		},
-		output: text(""),
+		output: toolText(""),
 		async execute(args) {
 			const peer = peers.get(args.peer);
 			if (peer === void 0) return `Unknown peer "${args.peer}". Run a2a_peers for the connected names.`;
@@ -1706,7 +1754,7 @@ function registerInboxTools(tools, options) {
 				"body"
 			]
 		},
-		output: text(""),
+		output: toolText(""),
 		async execute(args, exec) {
 			const peer = peers.get(args.peer);
 			if (peer === void 0) return `Unknown peer "${args.peer}". Run a2a_peers for the connected names.`;
@@ -1760,7 +1808,7 @@ function registerInboxTools(tools, options) {
 					}
 				}
 			},
-			output: text(""),
+			output: toolText(""),
 			async execute(args, exec) {
 				const session = localSessionId(exec);
 				if (session === void 0) return "This tool needs an agent session.";
@@ -1809,7 +1857,7 @@ function registerInboxTools(tools, options) {
 					}
 				}
 			},
-			output: text(""),
+			output: toolText(""),
 			async execute(args, exec) {
 				const session = localSessionId(exec);
 				if (session === void 0) return "This tool needs an agent session.";
@@ -1861,7 +1909,7 @@ function registerInboxTools(tools, options) {
 				},
 				required: ["messageId", "body"]
 			},
-			output: text(""),
+			output: toolText(""),
 			async execute(args, exec) {
 				const session = localSessionId(exec);
 				if (session === void 0) return "This tool needs an agent session.";
@@ -1920,7 +1968,7 @@ function registerInboxTools(tools, options) {
 				},
 				required: ["messageIds", "reason"]
 			},
-			output: text(""),
+			output: toolText(""),
 			async execute(args, exec) {
 				const session = localSessionId(exec);
 				if (session === void 0) return "This tool needs an agent session.";
@@ -3606,6 +3654,34 @@ function apply(ctx, config = {}) {
 	const persisted = loadConfig();
 	const mergedConfig = mergePersisted(config, persisted);
 	const configPath = resolveConfigPath();
+	/**
+	* Live inbound readiness observed by the current-session tool. The server
+	* block fills these once it knows whether the A2A routes are serving and
+	* whether inbound delivery (the inbox port/executor) is ready.
+	*/
+	const inboundReadiness = {
+		serving: false,
+		deliveryReady: false
+	};
+	/**
+	* Deliverability verdict for `a2a_current_session`, from the same checks as
+	* inbound admission: live agent OR persisted projection for existence, the
+	* server routes being registered, and the inbox port being available.
+	*/
+	const currentSessionDeliverable = (probeCtx, sessionId, exec) => {
+		const origin = exec.agent?.session?.header?.origin;
+		if (origin === "subagent" || origin === "side") return "no (non-top-level session)";
+		if (!inboundReadiness.serving) return "no (A2A inbound service is not listening)";
+		if (!inboundReadiness.deliveryReady) return "no (A2A inbound delivery is not ready)";
+		try {
+			const registry = probeAgentRegistry(probeCtx);
+			if (registry?.get?.(sessionId) !== void 0) return "yes";
+			if (sessionProjectionMtime(sessionId) !== void 0) return "yes";
+			return registry === void 0 ? "unknown (session registry is unavailable)" : "no (unknown session on this agent)";
+		} catch {
+			return "unknown (session existence could not be checked)";
+		}
+	};
 	const dashboardHosts = new Set(mergedConfig.dashboardHosts ?? []);
 	const observability = resolveObservability(persisted.server?.observability ?? {}, process.env);
 	const { watchdogMs, idleLogMs, stallMs } = observability;
@@ -3736,6 +3812,12 @@ function apply(ctx, config = {}) {
 			dashboardApiRegistered = false;
 			apiRoute?.();
 		}, "a2a: dashboard api cleanup");
+	});
+	ctx.inject(["tools"], (toolsCtx) => {
+		toolsCtx.effect(() => {
+			const registered = registerCurrentSessionTool(toolsCtx.tools, { deliverable: (sessionId, exec) => currentSessionDeliverable(toolsCtx, sessionId, exec) });
+			return () => registered?.dispose();
+		}, "a2a: current-session tool");
 	});
 	if (wantsClient) {
 		const agentName = mergedConfig.name ?? "remote";
@@ -4539,6 +4621,8 @@ function apply(ctx, config = {}) {
 				probeTimer.unref?.();
 				ctx.effect(() => () => clearTimeout(probeTimer), "a2a: self-probe cleanup");
 				let enabled = wantsServer;
+				inboundReadiness.serving = enabled;
+				inboundReadiness.deliveryReady = inboxPort !== void 0;
 				let disposers = [];
 				let corsAllowlist = normalizeOrigins(mergedConfig.corsOrigins);
 				if (corsAllowlist.includes("*")) logger?.warn?.("[a2a] corsOrigins includes \"*\": the inbound A2A endpoint accepts cross-origin browser calls from ANY site. Set an explicit origin allowlist unless this host is fully trusted and, ideally, gate it with authToken.");
@@ -4665,6 +4749,7 @@ function apply(ctx, config = {}) {
 							enabled = false;
 							logger?.info?.("[a2a] A2A server disabled");
 						}
+						inboundReadiness.serving = enabled;
 						const next = loadConfig();
 						next.server = {
 							...next.server ?? {},
@@ -4780,6 +4865,8 @@ function apply(ctx, config = {}) {
 				});
 				return () => {
 					unregisterRoutes();
+					inboundReadiness.serving = false;
+					inboundReadiness.deliveryReady = false;
 					disposeExecutor?.().catch((err) => logger?.error?.(`[a2a] executor dispose failed: ${err.message}`));
 				};
 			}, "a2a: server routes");

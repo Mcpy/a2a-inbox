@@ -499,8 +499,8 @@ test('client mode dashboard tracks outbound agent and supports close', async () 
     agentCardUrl: `http://127.0.0.1:${mock!.port}`,
   });
   await new Promise((r) => setTimeout(r, 80));
-  // v3: one peer connection installs the seven inbox tools.
-  assert.equal(tools.defs.length, 7);
+  // v3: the unconditional current-session tool plus the seven peer/box tools.
+  assert.equal(tools.defs.length, 8);
   // The shared registry now carries the outbound connection.
   const { getSharedRegistry } = await import('../src/dashboard.js');
   const snap = getSharedRegistry().snapshot();

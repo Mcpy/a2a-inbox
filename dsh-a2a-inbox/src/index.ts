@@ -27,7 +27,7 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { registerAgentTools, INBOX_TOOL_COUNT } from './outbound.js';
+import { registerAgentTools, registerCurrentSessionTool, INBOX_TOOL_COUNT } from './outbound.js';
 import { Inbox, type DeliveryPort } from './inbox.js';
 import { fetchAgentCard, pickInterface } from './card.js';
 import { A2AServer, type ServerOptions, createDshAgentExecutor, type AgentRegistryLike } from './server.js';
@@ -249,6 +249,37 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
   const persisted: PersistedA2AConfig = loadPersistedA2A();
   const mergedConfig: A2APluginConfig = mergePersisted(config, persisted);
   const configPath = resolveConfigPath();
+  /**
+   * Live inbound readiness observed by the current-session tool. The server
+   * block fills these once it knows whether the A2A routes are serving and
+   * whether inbound delivery (the inbox port/executor) is ready.
+   */
+  const inboundReadiness = { serving: false, deliveryReady: false };
+  /**
+   * Deliverability verdict for `a2a_current_session`, from the same checks as
+   * inbound admission: live agent OR persisted projection for existence, the
+   * server routes being registered, and the inbox port being available.
+   */
+  const currentSessionDeliverable = (
+    probeCtx: Context,
+    sessionId: string,
+    exec: { agent?: { session?: { header?: { origin?: string } } } },
+  ): string => {
+    const origin = exec.agent?.session?.header?.origin;
+    if (origin === 'subagent' || origin === 'side') return 'no (non-top-level session)';
+    if (!inboundReadiness.serving) return 'no (A2A inbound service is not listening)';
+    if (!inboundReadiness.deliveryReady) return 'no (A2A inbound delivery is not ready)';
+    try {
+      const registry = probeAgentRegistry(probeCtx);
+      if (registry?.get?.(sessionId) !== undefined) return 'yes';
+      if (sessionProjectionMtime(sessionId) !== undefined) return 'yes';
+      return registry === undefined
+        ? 'unknown (session registry is unavailable)'
+        : 'no (unknown session on this agent)';
+    } catch {
+      return 'unknown (session existence could not be checked)';
+    }
+  };
   // The dashboard API is loopback-only by default (no DNS-rebinding surface).
   // An operator who opens the GUI over the LAN needs their own host trusted, so
   // the advertised baseUrl host and an explicit list join the allowlist.
@@ -415,6 +446,16 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
       }, 'a2a: dashboard api cleanup');
     });
   }
+
+  // ── current-session tool: registered regardless of mode / peers / config ──
+  ctx.inject(['tools'], (toolsCtx) => {
+    toolsCtx.effect(() => {
+      const registered = registerCurrentSessionTool(toolsCtx.tools, {
+        deliverable: (sessionId, exec) => currentSessionDeliverable(toolsCtx, sessionId, exec),
+      });
+      return () => registered?.dispose();
+    }, 'a2a: current-session tool');
+  });
 
   // ── client mode: remote skills → ctx.tools ────────────────────────────────
   if (wantsClient) {
@@ -1335,6 +1376,8 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
         // explicit server.enabled). A client-only profile mounts the effect but
         // keeps routes off until the UI enables the server.
         let enabled = wantsServer;
+        inboundReadiness.serving = enabled;
+        inboundReadiness.deliveryReady = inboxPort !== undefined;
         let disposers: Array<() => void> = [];
         // Mutable CORS allowlist, read per-request so a UI change takes effect
         // live (like authToken) without rebuilding routes. Normalized to unique,
@@ -1495,6 +1538,7 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
               enabled = false;
               logger?.info?.('[a2a] A2A server disabled');
             }
+            inboundReadiness.serving = enabled;
             // Persist server.enabled so the choice survives restart (mergePersisted
             // maps server.enabled → serverEnabled → wantsServer on next boot).
             const next: PersistedA2AConfig = loadPersistedA2A();
@@ -1605,6 +1649,8 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
 
         return () => {
           unregisterRoutes();
+          inboundReadiness.serving = false;
+          inboundReadiness.deliveryReady = false;
           // Dispose every live per-context inbound session on unload/teardown.
           void disposeExecutor?.().catch((err) => logger?.error?.(`[a2a] executor dispose failed: ${(err as Error).message}`));
         };

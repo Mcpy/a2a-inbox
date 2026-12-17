@@ -9,7 +9,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import semver from 'semver';
 import { apply, inferBaseUrl, webServerBaseUrl } from '../src/index.js';
-import { registerAgentTools } from '../src/outbound.js';
+import { registerAgentTools, registerCurrentSessionTool } from '../src/outbound.js';
 import { makeFakeCtx, startMockAgent } from './fixtures.js';
 
 const require = createRequire(import.meta.url);
@@ -158,5 +158,32 @@ test('real DSH ToolRuntime accepts, executes and disposes outbound A2A tools', a
     registered.forEach((tool) => tool.dispose());
     disposeRoot();
     await new Promise<void>((resolve, reject) => mock.server.close((err) => err ? reject(err) : resolve()));
+  }
+});
+
+test('real DSH ToolRuntime registers and executes a2a_current_session', async () => {
+  const ctx = new Context().extend({ systemPrompt: { tools: () => () => {} } });
+  const tools = new ToolRuntime(ctx);
+  const disposeRoot = tools.setRoot(new NativeToolRegistry('compat-current-session'));
+  const registered = registerCurrentSessionTool(tools, { deliverable: () => 'yes' });
+  try {
+    assert.ok(registered);
+    assert.ok(tools.getAll().some((tool) => tool.name === 'a2a_current_session'));
+    const batch = await tools.execute({
+      calls: [{ type: 'tool-call', id: 'current-call', name: 'a2a_current_session', arguments: '{}' }],
+      agent: { id: 'session-real', session: { id: 'session-real', header: {} }, status: 'idle' },
+      signal: new AbortController().signal,
+    } as never);
+    const result = batch.results.find((entry) => entry.callId === 'current-call')?.result;
+    assert.equal(result?.isError, false);
+    const text = result?.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+      .map((block) => block.text)
+      .join('');
+    assert.match(String(text), /^session-real\n\nHints:\n/);
+    assert.match(String(text), /deliverable: yes$/);
+  } finally {
+    registered?.dispose();
+    disposeRoot();
   }
 });

@@ -1,10 +1,11 @@
 /**
- * dsh-a2a-inbox — the seven model-facing tools of the a2a-inbox profile.
+ * dsh-a2a-inbox — the model-facing tools of the a2a-inbox profile.
  *
  * Four talk to a peer (`a2a_peers`, `a2a_sessions`, `a2a_send`, `a2a_reply`);
  * three operate the local box (`a2a_inbox_list`, `a2a_inbox_fetch`,
- * `a2a_inbox_drop`). The box tools need no network: they read this session's
- * own inbox, which is why the same tool text works on every host.
+ * `a2a_inbox_drop`); and `a2a_current_session` returns this conversation's own
+ * A2A-deliverable id. The box and current-session tools need no network
+ * configuration.
  *
  * @module @m-cpy/dsh-a2a-inbox/outbound
  */
@@ -21,7 +22,7 @@ export interface PeerConnection {
     card: AgentCard;
     dispose: () => void;
 }
-/** How many model-facing tools the profile installs (peer-facing + box ones). */
+/** How many peer-facing + box tools the first peer connection installs. */
 export declare const INBOX_TOOL_COUNT = 7;
 /** Every connected peer, in connection order. */
 export declare function listPeerConnections(): PeerConnection[];
@@ -52,11 +53,40 @@ export interface RegisteredTool {
     connectionId?: string;
     dispose: () => void;
 }
+/** Tool execution context fields the local tools need. */
+export interface ToolExecSession {
+    agent?: {
+        sessionId?: string;
+        id?: string;
+        session?: {
+            id?: string;
+            header?: {
+                origin?: string;
+            };
+        };
+    };
+    signal?: AbortSignal;
+}
+/**
+ * Register `a2a_current_session` (once per plugin apply, independent of peer
+ * connections and A2A configuration).
+ *
+ * The output contract is shared across the three implementations:
+ *   1. first line = the raw wire `senderSessionId` value, no decoration
+ *   2. blank line + `Hints:` block
+ *   3. `deliverable: yes|no (reason)|unknown (reason)` on the normal path
+ * @param tools - DSH tool registry.
+ * @param options - deliverability verdict from the same checks as inbound delivery.
+ * @returns the tool's disposer (undefined if the host registry refused it).
+ */
+export declare function registerCurrentSessionTool(tools: ToolLike, options: {
+    deliverable: (sessionId: string, exec: ToolExecSession) => string | Promise<string>;
+}): RegisteredTool | undefined;
 /**
  * Connect one peer and register the inbox tools (once per process).
  *
  * A second call for another peer only adds that peer to the table: the model
- * always sees the same seven tools and picks the peer by name.
+ * always sees the same peer/box tools and picks the peer by name.
  * @param tools - DSH tool registry.
  * @param options - peer address plus this host's inbox.
  * @returns the disposers for whatever this call registered.
@@ -72,7 +102,7 @@ export interface InboxToolOptions {
     connectionId?: string;
 }
 /**
- * Register the seven tools.
+ * Register the peer-facing and box tools.
  * @param tools - DSH tool registry.
  * @param options - local inbox and identity.
  * @returns one disposer per registered tool.

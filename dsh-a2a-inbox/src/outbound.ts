@@ -1,10 +1,11 @@
 /**
- * dsh-a2a-inbox — the seven model-facing tools of the a2a-inbox profile.
+ * dsh-a2a-inbox — the model-facing tools of the a2a-inbox profile.
  *
  * Four talk to a peer (`a2a_peers`, `a2a_sessions`, `a2a_send`, `a2a_reply`);
  * three operate the local box (`a2a_inbox_list`, `a2a_inbox_fetch`,
- * `a2a_inbox_drop`). The box tools need no network: they read this session's
- * own inbox, which is why the same tool text works on every host.
+ * `a2a_inbox_drop`); and `a2a_current_session` returns this conversation's own
+ * A2A-deliverable id. The box and current-session tools need no network
+ * configuration.
  *
  * @module @m-cpy/dsh-a2a-inbox/outbound
  */
@@ -31,10 +32,10 @@ export interface PeerConnection {
 /** Process-wide peer table: names are the addressing key the model uses. */
 const peers = new Map<string, PeerConnection>();
 
-/** How many model-facing tools the profile installs (peer-facing + box ones). */
+/** How many peer-facing + box tools the first peer connection installs. */
 export const INBOX_TOOL_COUNT = 7;
 
-/** Whether the seven tools were already registered in this process. */
+/** Whether the peer-facing and box tools were already registered in this process. */
 let toolsRegistered = false;
 
 /** Every connected peer, in connection order. */
@@ -109,16 +110,85 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Tool execution context fields the local tools need. */
+export interface ToolExecSession {
+  agent?: {
+    sessionId?: string;
+    id?: string;
+    session?: { id?: string; header?: { origin?: string } };
+  };
+  signal?: AbortSignal;
+}
+
 /** Local session id of the calling agent, from the tool exec context. */
-function localSessionId(exec: { agent?: { sessionId?: string; session?: { id?: string } } } | undefined): string | undefined {
-  return exec?.agent?.sessionId ?? exec?.agent?.session?.id;
+function localSessionId(exec: ToolExecSession | undefined): string | undefined {
+  return exec?.agent?.session?.id ?? exec?.agent?.sessionId ?? exec?.agent?.id;
+}
+
+/** Render a value as the single text block DSH tools return. */
+function toolText(value: string) {
+  return ({
+    schema: { type: 'string' },
+    render: (_args: unknown, result: unknown) => [{ type: 'text', text: String(result) }],
+  }) as never;
+}
+
+/**
+ * Register `a2a_current_session` (once per plugin apply, independent of peer
+ * connections and A2A configuration).
+ *
+ * The output contract is shared across the three implementations:
+ *   1. first line = the raw wire `senderSessionId` value, no decoration
+ *   2. blank line + `Hints:` block
+ *   3. `deliverable: yes|no (reason)|unknown (reason)` on the normal path
+ * @param tools - DSH tool registry.
+ * @param options - deliverability verdict from the same checks as inbound delivery.
+ * @returns the tool's disposer (undefined if the host registry refused it).
+ */
+export function registerCurrentSessionTool(
+  tools: ToolLike,
+  options: {
+    deliverable: (sessionId: string, exec: ToolExecSession) => string | Promise<string>;
+  },
+): RegisteredTool | undefined {
+  const dispose = tools.register?.({
+    name: 'a2a_current_session',
+    description:
+      'Return this agent\'s current session id for A2A delivery: the exact value used as senderSessionId on the wire. ' +
+      'Use it when the user asks for the current session id to give to another agent, so the peer can deliver into this existing conversation with a2a_send(sessionId=<id>). ' +
+      'Zero arguments, read-only, local; it does not list other sessions or expose credentials. If there is no current session context, it returns a clear error.',
+    parameters: { type: 'object', properties: {} },
+    output: toolText(''),
+    async execute(_args: unknown, exec?: ToolExecSession): Promise<string> {
+      const session = localSessionId(exec);
+      if (session === undefined) {
+        return 'No current session context: this tool only works inside a conversation turn.';
+      }
+      let verdict: string;
+      try {
+        verdict = await options.deliverable(session, exec ?? {});
+      } catch {
+        verdict = 'unknown (deliverability could not be determined)';
+      }
+      return [
+        session,
+        '',
+        'Hints:',
+        `- Peers deliver here with a2a_send(sessionId=${session}). To answer a message already in your box, use a2a_reply.`,
+        '- Whether the peer\'s a2a_sessions lists this conversation does not affect delivery: sending by id works even when it is not listed.',
+        `- deliverable: ${verdict}`,
+      ].join('\n');
+    },
+  });
+  if (typeof dispose !== 'function') return undefined;
+  return { name: 'a2a_current_session', dispose };
 }
 
 /**
  * Connect one peer and register the inbox tools (once per process).
  *
  * A second call for another peer only adds that peer to the table: the model
- * always sees the same seven tools and picks the peer by name.
+ * always sees the same peer/box tools and picks the peer by name.
  * @param tools - DSH tool registry.
  * @param options - peer address plus this host's inbox.
  * @returns the disposers for whatever this call registered.
@@ -183,7 +253,7 @@ export interface InboxToolOptions {
 }
 
 /**
- * Register the seven tools.
+ * Register the peer-facing and box tools.
  * @param tools - DSH tool registry.
  * @param options - local inbox and identity.
  * @returns one disposer per registered tool.
@@ -198,12 +268,6 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
     if (dispose) out.push({ name: definition.name, connectionId: options.connectionId, dispose });
   };
 
-  /** Render a value as the single text block DSH tools return. */
-  const text = (value: string) => ({
-    schema: { type: 'string' },
-    render: (_args: unknown, result: unknown) => [{ type: 'text', text: String(result) }],
-  }) as never;
-
   add({
     name: 'a2a_peers',
     description:
@@ -211,7 +275,7 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
       'Use it when you need a peer name, or to check whether the peer you want is connected.\n' +
       'It lists peers only — for the peer\'s conversations use a2a_sessions.',
     parameters: { type: 'object', properties: {} },
-    output: text(''),
+    output: toolText(''),
     async execute(): Promise<string> {
       const all = listPeerConnections();
       if (all.length === 0) return 'No peer is configured. Add a peer address and token in the a2a settings first.';
@@ -237,7 +301,7 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
       },
       required: ['peer'],
     },
-    output: text(''),
+    output: toolText(''),
     async execute(args: { peer: string; keyword?: string; limit?: number; offset?: number }): Promise<string> {
       const peer = peers.get(args.peer);
       if (peer === undefined) return `Unknown peer "${args.peer}". Run a2a_peers for the connected names.`;
@@ -287,7 +351,7 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
       },
       required: ['peer', 'topic', 'body'],
     },
-    output: text(''),
+    output: toolText(''),
     async execute(
       args: { peer: string; sessionId?: string; newSession?: boolean; topic: string; body: string; mustReply?: boolean },
       exec?: { agent?: { sessionId?: string; session?: { id?: string } }; signal?: AbortSignal },
@@ -350,7 +414,7 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
           limit: { type: 'number', description: 'Max pending entries, default 20.' },
         },
       },
-      output: text(''),
+      output: toolText(''),
       async execute(
         args: { peer?: string; includeSuspended?: boolean; limit?: number },
         exec?: { agent?: { sessionId?: string; session?: { id?: string } } },
@@ -395,7 +459,7 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
           peer: { type: 'string', description: 'Disambiguator: message ids are unique per sender, so pass the peer if a2a_inbox_list showed the same id from two peers.' },
         },
       },
-      output: text(''),
+      output: toolText(''),
       async execute(
         args: { messageId?: string; messageIds?: string[]; fromSuspended?: boolean; peer?: string },
         exec?: { agent?: { sessionId?: string; session?: { id?: string } } },
@@ -446,7 +510,7 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
         },
         required: ['messageId', 'body'],
       },
-      output: text(''),
+    output: toolText(''),
       async execute(
         args: { messageId: string; body: string; topic?: string; mustReply?: boolean; peer?: string },
         exec?: { agent?: { sessionId?: string; session?: { id?: string } }; signal?: AbortSignal },
@@ -513,7 +577,7 @@ export function registerInboxTools(tools: ToolLike, options: InboxToolOptions): 
         },
         required: ['messageIds', 'reason'],
       },
-      output: text(''),
+      output: toolText(''),
       async execute(
         args: { messageIds: string[]; reason: string; peer?: string },
         exec?: { agent?: { sessionId?: string; session?: { id?: string } } },
