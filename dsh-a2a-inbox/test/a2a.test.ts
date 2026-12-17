@@ -473,6 +473,23 @@ test('dashboard API serves snapshot and routes control actions', async () => {
   assert.ok(Array.isArray(snap.outbound));
   ctx.disposeEffects();
 });
+
+test('custom HTTP routes declare their DSH host admission policy', () => {
+  const web = makeFakeWebServer();
+  const ctx = makeFakeCtx({ webServer: web });
+  apply(ctx as never, {
+    mode: 'server',
+    baseUrl: 'http://127.0.0.1:3080',
+    agentName: 'DSH',
+    agentDescription: 'D',
+    agentVersion: '0.1.0',
+  });
+  const byPath = new Map(web.routes.map((route) => [route.path, route]));
+  assert.equal(byPath.get('/a2a/api')?.auth, 'required', 'the settings API requires a DSH Peer');
+  assert.equal(byPath.get('/.well-known/agent-card.json')?.auth, 'anonymous', 'AgentCard discovery is host-anonymous');
+  assert.equal(byPath.get('/a2a')?.auth, 'anonymous', 'A2A RPC self-authenticates per-peer Bearer tokens');
+  ctx.disposeEffects();
+});
 test('client mode dashboard tracks outbound agent and supports close', async () => {
   const tools = makeFakeTools();
   const ctx = makeFakeCtx({ tools });

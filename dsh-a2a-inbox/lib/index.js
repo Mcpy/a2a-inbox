@@ -3687,6 +3687,7 @@ function apply(ctx, config = {}) {
 		apiRoute = ctx.webServer.register({
 			kind: "prefix",
 			path: DEFAULT_API_PATH,
+			auth: "required",
 			handler: async (req, res) => {
 				if (!trustedDashboardHost(req, dashboardHosts)) {
 					res.writeHead(403, { "content-type": "text/plain" });
