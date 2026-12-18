@@ -114,7 +114,7 @@ L1 完全合规（含官方 extension 声明机制），L2 是本项目自定义
 
 实现上有个易错点：**"共享 token 已认证但无名"和"完全没凭据"是两种状态，不能在任何中间层合并**。把前者归一化成后者（例如 `verdict || undefined`），判定就会退回"按自报名字"，而且纯函数单测是绿的——必须有一条从 HTTP 入口打到底的用例。
 
-**不存在开放模式（fail-closed）**：入站 JSON-RPC 必须始终携带一个已配置的 Bearer；未配置任何入站凭据（既无 per-peer token 也无显式共享 token）时，所有入站 RPC 必须返回 `401 + -32041`，不得因为"还没配凭据"就放行。只有 per-peer token 而没有共享 token 时，缺失/未知 token 同样 401；共享 token 只有在显式配置后才被接受，且仍只按上表记匿名。AgentCard 的 `GET` 发现可公开读取（并声明 `bearerAuth` 要求），但 JSON-RPC 永远要凭据。
+**不存在开放模式（fail-closed）**：入站 JSON-RPC 必须始终携带一个已配置的 Bearer；未配置任何入站凭据（既无 per-peer token 也无显式共享 token）时，所有入站 RPC 必须返回 `401 + -32041`，不得因为"还没配凭据"就放行。只有 per-peer token 而没有共享 token 时，缺失/未知 token 同样 401；共享 token 只有在显式配置后才被接受，且仍只按上表记匿名。AgentCard 的 `GET` 发现可公开读取，并在卡片中声明 Bearer 安全要求（`securitySchemes` + `securityRequirements`）；**安全方案的键名由各端自定**（如 `bearerAuth` / `ws` / `peer`），不要求统一，对端不得依赖固定键名；JSON-RPC 永远要凭据。
 
 **出站该用哪把 token**：必须用"对端会把你认成你"的那把——对端 `peerTokens` 里映射到你名字的那个值。用共享 secret 出站，对端要么记成匿名，要么按你自报的名字记（更糟）。反例：`<shared-anon-token>` 是 pi 认 dsh 的匿名入口 token，拿它给别的对端发消息会被归到 dsh 名下。
 

@@ -48,7 +48,7 @@ v1.4 变更：补三条时序/身份类踩坑（#22–#24：两层归一化、�
 - ack 必须含 `delivered:true`（§4.6 的成功判据）
 - extension URI + `required:true`；错误码 `-32040/-32041/-32042/-32043/-32045/-32046/-32047`
 - 身份：per-peer Bearer 认人；**共享 secret 只认证、不指名**（记匿名，且不采信 `senderName`、不据此学地址绑定）；出站必须用"对端会把你认成你"的那把 token
-- 入站默认拒绝（fail-closed）：**没有开放模式**；未配置任何入站凭据时所有 RPC 必须 401 + `-32041`；只有 per-peer token 而无共享 token 时缺失/未知 token 同样 401；共享 token 仅显式配置时接受且只记匿名；AgentCard 可公开但声明 `bearerAuth`
+- 入站默认拒绝（fail-closed）：**没有开放模式**；未配置任何入站凭据时所有 RPC 必须 401 + `-32041`；只有 per-peer token 而无共享 token 时缺失/未知 token 同样 401；共享 token 仅显式配置时接受且只记匿名；AgentCard 可公开但必须声明 Bearer 安全要求（`securitySchemes` 键名各端自定，如 `bearerAuth`/`ws`/`peer`，不要求统一）
 - 鉴权失败：**401 + `WWW-Authenticate: Bearer` + body `-32041`**（出站客户端要读 body 的码，别把 401 当不可达重试）
 - 去重键 = `(peer, messageId)` **且正文逐字节相同**；同 id 异正文 → `-32043`；重试必须原样重放正文（本地先自检能否复现）
 - 回信目标**只认对方自报的 `senderSessionId`**：`-32040` 就是失败，计数到 3 次挂起；**不猜会话、不代建会话**
