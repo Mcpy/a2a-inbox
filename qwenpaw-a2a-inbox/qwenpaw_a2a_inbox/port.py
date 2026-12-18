@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """L3 宿主适配：把 QwenPaw 的会话原语接成盒子的投递端口。
 
-QwenPaw 与 DSH / pi 的差别（以及由此产生的三处降级）：
+QwenPaw 与 DSH / pi 的差别（以及由此产生的降级与升级）：
 
 ============================  ==========================================
 宿主原语                      QwenPaw 的对应物
@@ -10,17 +10,30 @@ QwenPaw 与 DSH / pi 的差别（以及由此产生的三处降级）：
 轮末 settled                 ``ChatManager.mark_chat_finished``（成功终止
                               + producer 正常耗尽后调用）
 唤醒（起一轮）                ``TaskTracker.attach_or_start`` + console 频道
-不唤醒地注入上下文            **没有** —— 只能把提醒作为新一轮的用户输入
+不唤醒地注入上下文            **2.3.1 起**：``workspace.steer_runs`` 的
+                              ``SteerControl.accept``（用户插话，reasoning
+                              边界注入当前轮；与 pi 的 steer 同构，与 DSH
+                              的系统提示词 inject 不同范畴）
 ============================  ==========================================
 
-两处必须诚实处理的降级：
+一处必须诚实处理的降级（2.3.1 起不再是"无 inject"）：
 
-1. **没有 inject**：目标会话在推理时，提醒不打断也不注入，只标记 ``queued``，
-   等轮末结算后作为下一轮的首行交付。
-2. **唤醒会撞上忙碌**：``attach_or_start`` 在同一 chat 已有 run 时返回
-   ``is_new_run=False``（HTTP 层等价于 409）。协议要求「忙则排队、不可拒收」
-   —— 拒收一个唤醒等于让积压饿死，因此这里转成 ``queued`` 并入队，
-   由 :class:`Supervisor` 在会话空闲后补发。
+1. **忙时不再只能排队**：宿主 2.3.1 新增 steer 原语后，忙碌会话的提醒
+   优先 ``SteerControl.accept`` 注入当前轮（下一 reasoning 边界落地，
+   不打断在跑的工具）；宿主拒收（``blocking_interaction`` 等）或旧版
+   宿主没有 ``steer_runs`` 时，转 ``queued`` 并入队，由
+   :class:`Supervisor` 在会话空闲后补发。协议要求「忙则排队、不可拒收」
+   —— 拒收一个提醒等于让积压饿死，steer 只是排队之上的增益路径。
+
+steer 回执的诚实语义（对齐 pi 的 hostQueued 经验）：
+
+* ``accept`` 成功 = 宿主**可靠接受**了提醒（receipt 持久化为 accepted），
+  但还不是"送达"——真正注入 agent context 是 ``applied``；
+* 轮末结算前未 apply 的 accepted 会被宿主 ``fail_steers``（如
+  ``turn_finished`` / ``invocation_lost``），插件轮询到 failed 后降级
+  回排队重试；
+* 送达确认（reminder ``delivered`` + 预算消耗）只在轮询到 ``applied``
+  时发生——绝不把 accept 冒充 applied（协议 §5「送达诚实性」）。
 """
 
 from __future__ import annotations
@@ -29,6 +42,7 @@ import asyncio
 import time
 import contextlib
 import logging
+import uuid
 from datetime import datetime
 from typing import Any
 
@@ -60,6 +74,19 @@ CONSOLE_CHANNEL = "console"
 
 #: console 频道的默认用户 id。
 DEFAULT_USER_ID = "default"
+
+#: steer 拒收后的重试退避（秒）。与 wake 失败的 60s 退避分开：steer 是
+#: 进程内轻调用，拒收往往只是暂时状态（如 ``blocking_interaction``——
+#: 用户正在确认工具调用），解除后很快就能注入；按 pi 经验归入"降级
+#: 排队"而非"失败重试"，5s 短退避既不猛打也不错过窗口。
+STEER_RETRY_BACKOFF_S = 5.0
+
+#: 在途 steer 的逃生门（秒）。accepted 正常情况下 <1s 内就会在下一个
+#: reasoning 边界 applied；挂超过这个时长说明宿主侧异常（turn 卡死/
+#: settle 丢失），必须放弃守卫降级排队——宁可迟到 applied 后多一条
+#: 重复提醒，也不能让积压被在途守卫饿死（pi 的 hostQueued 守卫没有
+#: 逃生门，我们补上）。
+STEER_ESCAPE_S = 120.0
 
 
 class WakeQueue:
@@ -124,6 +151,11 @@ class QwenPawPort:
         self._console_channel: Any = None
         #: console 缓存归属的 workspace：workspace 换新即失效。
         self._console_ws: Any = None
+        #: 在途 steer 回执（按会话分组）：accepted 尚未终态的登记。
+        #: 结构 ``{session_id: [{client_message_id, turn_id, chat_session_id,
+        #: user_id, accepted_at}, ...]}``。accepted ≠ applied——送达确认
+        #: 由 Supervisor._poll_steers 轮询回执状态后标记。
+        self._steer_inflight: dict[str, list[dict[str, Any]]] = {}
 
     @property
     def wake_queue(self) -> WakeQueue:
@@ -148,15 +180,16 @@ class QwenPawPort:
     async def wake(self, session_id: str, text: str) -> str:
         """把提醒作为新一轮交付。
 
-        忙碌时**不拒收**：排进队列，由 :class:`Supervisor` 在会话空闲后补发。
+        忙碌时**不拒收**：先试 steer 注入当前轮（2.3.1 原语），投不进
+        再排进队列，由 :class:`Supervisor` 在会话空闲后补发。
 
         Args:
             session_id: 本地会话 id。
             text: 提醒文案。
 
         Returns:
-            ``delivered``（这一轮已经起来）/ ``queued``（已排队待下一轮）/
-            ``failed``（起不来）。
+            ``delivered``（这一轮已经起来）/ ``queued``（已排队待下一轮，
+            或已 steer 进当前轮在途）/ ``failed``（起不来）。
         """
         try:
             started = await self._start_turn(session_id, text)
@@ -169,9 +202,185 @@ class QwenPawPort:
             return "failed"
         if started:
             return "delivered"
-        # 撞上了正在跑的会话：排队，绝不丢。
+        # 撞上了正在跑的会话：先试 steer 注入当前轮（pi 同构的 light()
+        # 路径）；拒收/不支持再排队。两种结果对调用方都是 "queued"——
+        # 差别只在 accepted 走在途回执轮询（applied 才算送达），排队走
+        # 轮末 pump（空闲时 wake）。
+        if await self.steer(session_id, text) == "steered":
+            return "queued"
         self._wake_queue.push(session_id, text)
         return "queued"
+
+    # -- steer（2.3.1 用户插话原语） -----------------------------------------
+
+    async def steer(self, session_id: str, text: str) -> str:
+        """把提醒注入**正在运行的轮次**（宿主 steer 原语，>=2.3.1）。
+
+        进程内直连 ``workspace.steer_runs`` 的 :class:`SteerControl`，
+        不绕 HTTP 端点。注入发生在下一个 reasoning 边界（不打断在跑的
+        工具调用，与 pi 的 steer 同构）。
+
+        会话不存在时**不新建**——steer 不是起轮，没有会话就没有轮，
+        直接拒收（调用方降级排队，由 wake 路径按需建会话）。
+
+        本插件自 0.2.2 起只支持 QwenPaw >= 2.3.1（plugin.json 已声明），
+        不再为旧宿主保留降级分支。
+
+        Args:
+            session_id: 本地会话 id。
+            text: 提醒文案（调用方在投递时刻渲染，保证快照新鲜）。
+
+        Returns:
+            ``steered``（宿主已可靠接受，回执在途）/ ``refused``（宿主
+            判定当前不可插话，如 ``blocking_interaction`` / ``no_active_turn``）。
+        """
+        try:
+            chat_id = await self._chat_id_for(session_id)
+            if chat_id is None:
+                return "refused"
+            ws = await self._current_workspace()
+            chat = await ws.chat_manager.get_chat(chat_id)
+            if chat is None:
+                return "refused"
+            control = getattr(ws, "steer_runs", {}).get(self._steer_key(chat))
+            if control is None:
+                # 该会话当前没有活跃轮（或非 console/qwenpaw 后端）：
+                # 与宿主 GET steer 端点的 no_active_turn 同义。
+                return "refused"
+            reason = getattr(control, "unavailable", "no_active_turn")
+            if reason:
+                # 宿主亲口的拒收原因（blocking_interaction 等）：不算
+                # 失败，只是"此刻插不进"，调用方降级排队。
+                logger.debug(
+                    "a2a-inbox: steer refused | session=%s reason=%s",
+                    session_id, reason,
+                )
+                return "refused"
+            client_message_id = f"a2a-{uuid.uuid4().hex[:28]}"
+            receipt = await control.accept(
+                client_message_id,
+                [{"type": "text", "text": text}],
+            )
+            self._steer_inflight.setdefault(session_id, []).append(
+                {
+                    "client_message_id": client_message_id,
+                    "turn_id": receipt.get("turn_id") or control.turn_id,
+                    "chat_session_id": chat.session_id,
+                    "user_id": chat.user_id or DEFAULT_USER_ID,
+                    "accepted_at": time.monotonic(),
+                }
+            )
+            logger.info(
+                "[a2a] steer accepted | session=%s turn=%s cmid=%s "
+                "| 提醒已入宿主在途队列，下一 reasoning 边界落地",
+                session_id, control.turn_id, client_message_id,
+            )
+            return "steered"
+        except ValueError as exc:
+            # accept 校验失败（unsupported_content 等）：按拒收降级。
+            logger.debug(
+                "a2a-inbox: steer invalid | session=%s | %s: %s",
+                session_id, type(exc).__name__, exc,
+            )
+            return "refused"
+        except Exception:  # pylint: disable=broad-except
+            # steer 失败绝不冒充成功，也绝不中断投递链：降级排队。
+            logger.exception(
+                "a2a-inbox: steer failed | session=%s | 降级排队", session_id,
+            )
+            return "refused"
+
+    def _steer_key(self, chat: Any) -> Any:
+        """构造宿主 ``steer_runs`` 的 identity key。
+
+        与宿主 ``workspace.py`` 的注册键、``_steer_chat`` 端点的查询键
+        同源：``session_storage_identity(session_id, user_id, channel)``。
+        延迟导入 + 失败返回 None：键构造失败时 control 查不到 → refused，
+        投递链不断。
+        """
+        try:
+            from qwenpaw._session_request import session_storage_identity
+
+            return session_storage_identity(
+                chat.session_id,
+                chat.user_id,
+                CONSOLE_CHANNEL,
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.debug(
+                "a2a-inbox: steer key unavailable（宿主无 _session_request？）",
+                exc_info=True,
+            )
+            return None
+
+    def inflight_steers(self, session_id: str) -> int:
+        """该会话在途（accepted 未终态）的 steer 回执数。
+
+        inbox.watchdog 用它做 hostQueued 守卫（pi 第①道闸）：宿主已
+        可靠接受提醒时看门狗**不升级唤醒**——否则长工具 >60s 时看门狗
+        会补发 wake，与在途 steer 叠成两条提醒（pi 2026-12 实测的坑）。
+        旧版宿主或非 QwenPaw 投递端口没有本方法，watchdog 用 getattr
+        兜底为 0，行为与升级前一致。
+        """
+        return len(self._steer_inflight.get(session_id, []))
+
+    def steer_inflight_snapshot(self) -> dict[str, list[dict[str, Any]]]:
+        """返回在途回执的浅拷贝快照（供 Supervisor 轮询，遍历时安全）。"""
+        return {
+            session_id: list(receipts)
+            for session_id, receipts in self._steer_inflight.items()
+        }
+
+    def steer_inflight_remove(self, session_id: str, client_message_id: str) -> None:
+        """移除一条已终态的在途回执。"""
+        receipts = self._steer_inflight.get(session_id)
+        if not receipts:
+            return
+        self._steer_inflight[session_id] = [
+            item for item in receipts
+            if item["client_message_id"] != client_message_id
+        ]
+        if not self._steer_inflight[session_id]:
+            self._steer_inflight.pop(session_id, None)
+
+    async def steer_receipt_status(
+        self,
+        session_id: str,
+        receipt: dict[str, Any],
+    ) -> str:
+        """查询一条在途回执的当前状态。
+
+        直连宿主 ``transcript_store.list_steers``（sqlite 事件日志里的
+        ``steer.receipt``）。查询失败**保守返回 accepted**（当在途，
+        等逃生门）——查不了就当还没终态，绝不能猜成 delivered。
+
+        Returns:
+            ``accepted`` / ``applied`` / ``failed``；回执丢失也按
+            ``accepted`` 处理（宿主可能还没落盘，轮询会再来）。
+        """
+        ws = await self._current_workspace()
+        store = getattr(ws, "transcript_store", None)
+        if store is None or not hasattr(store, "list_steers"):
+            return "accepted"
+        try:
+            rows = await asyncio.to_thread(
+                store.list_steers,
+                session_id=receipt["chat_session_id"],
+                turn_id=receipt["turn_id"],
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.debug(
+                "a2a-inbox: steer receipt query failed | session=%s "
+                "cmid=%s | 按在途处理",
+                session_id, receipt["client_message_id"],
+                exc_info=True,
+            )
+            return "accepted"
+        wanted = receipt["client_message_id"]
+        for row in rows or []:
+            if row.get("client_message_id") == wanted:
+                return str(row.get("status") or "accepted")
+        return "accepted"
 
     # -- 内部 ---------------------------------------------------------------
 
@@ -369,6 +578,10 @@ class Supervisor:
         #: 唤醒失败的退避（monotonic 时刻）：failed 每秒重试会把 traceback
         #: 刷成噪声，60s 退避既压噪又保住「持续重试」。
         self._wake_retry_after: dict[str, float] = {}
+        #: steer 拒收的短退避（monotonic 时刻）：与 wake 退避分开记账。
+        #: 拒收是暂时状态（blocking_interaction 等），5s 后再试；每秒猛试
+        #: 会把 debug 日志刷成噪声，也违背"降级排队而非失败重试"的定性。
+        self._steer_retry_after: dict[str, float] = {}
 
     async def start(self) -> None:
         """启动后台循环。"""
@@ -453,6 +666,10 @@ class Supervisor:
             return
         await self._settle_finished_turns()
         await self._pump_wake_queue()
+        # 在途 steer 回执轮询：applied 才算送达（协议 §5），failed/超时
+        # 降级排队。放在 pump 之后：pump 刚 steer 的下一 tick 才轮询，
+        # 时序天然安全。
+        await self._poll_steers()
         await self._inbox.watchdog(self._port)
         # 静默哨兵：只在静默超阈值时补一行 idle（不是定时心跳）。纯事件流看不见
         # "链路坏了"——sidecar 不 accept、代际失效都不产生任何状态变化。
@@ -702,6 +919,26 @@ class Supervisor:
                 )
                 continue
             if await self._port.status(session_id) != "idle":
+                # 会话在跑：steer 优先——把提醒注入**当前轮**，agent 在
+                # 下一 reasoning 边界就能看到，不用等轮末。拒收
+                # （blocking_interaction 等）按 pi 经验归入"降级排队"：
+                # 短退避后重试，不计失败。
+                if self._steer_retry_after.get(session_id, 0.0) > now:
+                    continue
+                text = render_nudge(pending, self._inbox.options.language)
+                outcome = await self._port.steer(session_id, text)
+                if outcome == "steered":
+                    self._port.wake_queue.take(session_id)
+                    self._steer_retry_after.pop(session_id, None)
+                    logger.info(
+                        "[a2a] queued reminder steered into running turn "
+                        "| session=%s | 排队提醒升级为轮内注入",
+                        session_id,
+                    )
+                elif outcome == "refused":
+                    self._steer_retry_after[session_id] = (
+                        time.monotonic() + STEER_RETRY_BACKOFF_S
+                    )
                 continue
             # 有 pending 也不用快照文本：计数可能已变（又来一条 / 取走一条），
             # 以投递时刻的 pending 重新渲染。
@@ -712,3 +949,56 @@ class Supervisor:
                 self._wake_retry_after.pop(session_id, None)
             elif outcome == "failed":
                 self._wake_retry_after[session_id] = time.monotonic() + 60.0
+
+    async def _poll_steers(self) -> None:
+        """轮询在途 steer 回执，把 accept→终态的差额诚实记账。
+
+        * ``applied`` —— 提醒已注入 agent context：mark_steer_delivered
+          （reminder 置 delivered + 消耗同批预算，与 wake delivered 同权重）。
+        * ``failed`` —— 宿主轮末结算未 apply（``turn_finished`` /
+          ``invocation_lost``）：清在途登记、清拒收退避，下一 tick 的
+          pump 会按此刻盒子重新渲染重试（steered 文本从不作 reminder
+          事实——reminder 一直停在 queued，本来就没说送达）。
+        * ``accepted`` 超过 :data:`STEER_ESCAPE_S` —— 逃生门：宿主侧
+          异常（settle 丢失/turn 卡死），放弃守卫降级排队。若宿主随后
+          迟到 applied，最多多一条重复提醒——比被在途守卫饿死积压好。
+
+        查询失败（transcript_store 不可用）保守按 accepted 在途处理，
+        等逃生门——绝不猜成 delivered。
+        """
+        snapshot = self._port.steer_inflight_snapshot()
+        if not snapshot:
+            return
+        now = time.monotonic()
+        for session_id, receipts in snapshot.items():
+            for receipt in receipts:
+                cmid = receipt["client_message_id"]
+                age = now - receipt["accepted_at"]
+                status = await self._port.steer_receipt_status(session_id, receipt)
+                if status == "applied":
+                    self._port.steer_inflight_remove(session_id, cmid)
+                    self._inbox.mark_steer_delivered(session_id)
+                    logger.info(
+                        "[a2a] steer applied | session=%s cmid=%s "
+                        "| 提醒已注入 agent context（送达确认）",
+                        session_id, cmid,
+                    )
+                elif status == "failed":
+                    self._port.steer_inflight_remove(session_id, cmid)
+                    self._steer_retry_after.pop(session_id, None)
+                    logger.info(
+                        "[a2a] steer failed -> fallback | session=%s cmid=%s "
+                        "| 宿主未 apply（轮末结算/调用丢失），降级排队重试",
+                        session_id, cmid,
+                    )
+                elif age > STEER_ESCAPE_S:
+                    self._port.steer_inflight_remove(session_id, cmid)
+                    self._steer_retry_after.pop(session_id, None)
+                    logger.warning(
+                        "[a2a] steer stuck ESCAPED | session=%s cmid=%s "
+                        "age=%.0fs | accepted 挂超 %.0fs（宿主异常），放弃"
+                        "在途守卫降级排队；若宿主迟到 applied 最多多一条"
+                        "重复提醒——比饿死积压好",
+                        session_id, cmid, age, STEER_ESCAPE_S,
+                    )
+                # accepted 未超时：继续等（在途守卫让 watchdog 不升级）。

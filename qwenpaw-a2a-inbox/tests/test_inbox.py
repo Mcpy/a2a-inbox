@@ -34,13 +34,22 @@ class FakePort:
     """记录提醒投递的假投递原语。
 
     ``status`` 可切换，用来模拟会话忙闲；``wake`` 记录每次唤醒的文本，
-    并按 ``outcome`` 返回投递结果。
+    并按 ``outcome`` 返回投递结果。``steer`` 同样可切换：``steer_outcome``
+    模拟宿主 steer 原语接受/拒收；``steers`` 记录每次插话的文本。
     """
 
-    def __init__(self, status: str = "idle", outcome: str = "delivered") -> None:
+    def __init__(
+        self,
+        status: str = "idle",
+        outcome: str = "delivered",
+        steer_outcome: str = "refused",
+    ) -> None:
         self.status_value = status
         self.outcome = outcome
         self.wakes: list[tuple[str, str]] = []
+        self.steer_outcome = steer_outcome
+        self.steers: list[tuple[str, str]] = []
+        self._inflight = 0
 
     async def status(self, session_id: str) -> str:
         """返回当前模拟状态。"""
@@ -50,6 +59,21 @@ class FakePort:
         """记录一次唤醒并返回预置结果。"""
         self.wakes.append((session_id, text))
         return self.outcome
+
+    async def steer(self, session_id: str, text: str) -> str:
+        """记录一次插话并返回预置结果（refused = 宿主拒收，默认值）。"""
+        self.steers.append((session_id, text))
+        if self.steer_outcome == "steered":
+            self._inflight += 1
+        return self.steer_outcome
+
+    def inflight_steers(self, session_id: str) -> int:
+        """在途 steer 数（测试里随 steered 手动增减）。"""
+        return self._inflight
+
+    def settle_inflight(self) -> None:
+        """模拟在途回执全部终态（applied/failed 后由测试清零）。"""
+        self._inflight = 0
 
 
 def _inbound(
@@ -602,6 +626,90 @@ class TestLoggingNamespace(unittest.TestCase):
                 mod.logger.name.startswith("qwenpaw.a2a_inbox"),
                 f"{mod.__name__} 的 logger 在宿主收集范围外: {mod.logger.name}",
             )
+
+
+class TestSteerDelivery(InboxTestBase):
+    """忙时 steer 优先的投递语义（0.2.2，宿主 >=2.3.1）。
+
+    pi 同构路径的协议不变量：
+    * steered 只是"已交给宿主在途队列"——reminder 仍 queued，绝不谎报
+      delivered；applied 才由 Supervisor 确认（mark_steer_delivered）；
+    * 拒收（blocking_interaction 等）降级排队，行为与升级前完全一致；
+    * 在途 steer 让 watchdog 跳过升级（hostQueued 守卫，防双提醒）。
+    """
+
+    async def test_busy_steer_accepted_keeps_queued_not_delivered(self) -> None:
+        """忙时 steer 被接受：reminder 仍 queued（诚实——还没进 context）。"""
+        port = FakePort(status="running", steer_outcome="steered")
+        ack = await self.inbox.receive(
+            _inbound(message_id="st-1", peer="peer-b", body="正文"), port, self.now,
+        )
+        self.assertEqual(ack.mode, "queued")
+        self.assertTrue(ack.delivered)              # 落盒成功的语义不变
+        box = self.inbox._boxes["sess-local"]
+        self.assertEqual(box.reminder.state, "queued")
+        self.assertEqual(box.reminder.batch_wakes, 0)  # 没送达，不烧预算
+        self.assertEqual(len(port.steers), 1)
+        # 投递时刻渲染：提醒带计数快照，不带正文。
+        self.assertIn("1 条待处理", port.steers[0][1])
+        self.assertNotIn("正文", port.steers[0][1])
+
+    async def test_busy_steer_refused_falls_back_to_queue(self) -> None:
+        """忙时 steer 被拒：降级排队，与升级前行为一致。"""
+        port = FakePort(status="running", steer_outcome="refused")
+        ack = await self.inbox.receive(
+            _inbound(message_id="st-2", peer="peer-b", body="正文"), port, self.now,
+        )
+        self.assertEqual(ack.mode, "queued")
+        box = self.inbox._boxes["sess-local"]
+        self.assertEqual(box.reminder.state, "queued")
+        self.assertEqual(len(port.steers), 1)       # 试过了，拒了
+        self.assertEqual(len(port.wakes), 0)        # 忙时不 wake
+
+    async def test_watchdog_skips_upgrade_while_steer_inflight(self) -> None:
+        """hostQueued 守卫：在途 steer 让看门狗不升级（防双提醒）。"""
+        inbox = Inbox(self.path, InboxOptions(language="zh", watchdog_ms=1000))
+        port = FakePort(status="running", steer_outcome="steered")
+        await inbox.receive(
+            _inbound(message_id="st-3", peer="peer-b", body="正文"), port, self.now,
+        )
+        self.assertEqual(port._inflight, 1)
+        # 超过 watchdog 窗口：在途守卫拦住升级。
+        self.assertEqual(await inbox.watchdog(port, _t(self.now, 60)), [])
+        self.assertEqual(len(port.wakes), 0)
+        # 在途回执终态（Supervisor 轮询后清理）：守卫解除，watchdog 恢复升级。
+        port.settle_inflight()
+        rescued = await inbox.watchdog(port, _t(self.now, 120))
+        self.assertEqual(rescued, ["sess-local"])
+        self.assertEqual(len(port.wakes), 1)
+
+    async def test_mark_steer_delivered_spends_budget_and_clears_stall(self) -> None:
+        """applied 确认：delivered + 预算消耗 + STALLED 解除。"""
+        port = FakePort(status="running", steer_outcome="steered")
+        await self.inbox.receive(
+            _inbound(message_id="st-4", peer="peer-b", body="正文"), port, self.now,
+        )
+        box = self.inbox._boxes["sess-local"]
+        box.reminder.stall_reported = True           # 模拟之前喊过 STALLED
+        self.inbox.mark_steer_delivered("sess-local", _t(self.now, 30))
+        self.assertEqual(box.reminder.state, "delivered")
+        self.assertEqual(box.reminder.batch_wakes, 1)
+        self.assertFalse(box.reminder.stall_reported)
+        self.assertEqual(box.reminder.last_attempt_at,
+                         "2026-12-01T12:00:30+00:00")
+
+    async def test_mark_steer_delivered_ignores_unknown_session(self) -> None:
+        """没有盒子/无挂账时是安全的 no-op。"""
+        self.inbox.mark_steer_delivered("no-such")
+        self.inbox.mark_steer_delivered("sess-local")  # box 不存在
+        port = FakePort(status="running", steer_outcome="steered")
+        await self.inbox.receive(
+            _inbound(message_id="st-5", peer="peer-b", body="正文"), port, self.now,
+        )
+        box = self.inbox._boxes["sess-local"]
+        box.reminder.state = "none"                  # 无挂账
+        self.inbox.mark_steer_delivered("sess-local")
+        self.assertEqual(box.reminder.state, "none")
 
 
 if __name__ == "__main__":

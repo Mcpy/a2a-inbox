@@ -9,6 +9,10 @@ get_channel 永远 None，wake 永远失败而插件看起来一切正常。
 1. 投递前现取 workspace，解析到不同实例时清缓存并显形；
 2. 现取失败回退缓存引用（不能因为解析器抖动而拒投）；
 3. wake 失败必须进补发队列（一次失败 ≠ 永远沉默），pump 对失败退避 60s。
+
+steer 路径（0.2.2，宿主 >=2.3.1）的不变量：
+4. 忙时 steer 优先、拒收降级排队——steered 的提醒走在途回执轮询，
+   applied 才算送达；failed/超时逃生门降级，绝不谎报。
 """
 import asyncio
 import tempfile
@@ -38,6 +42,9 @@ class FakeTracker:
         await q.put(None)  # 让 drain 立即排干
         return q, True
 
+    async def detach_subscriber(self, chat_id: str, queue) -> None:
+        """撞忙路径的退订（_start_turn 的 is_new_run=False 分支）。"""
+
 
 class FakeChatManager:
     def __init__(self) -> None:
@@ -48,10 +55,17 @@ class FakeChatManager:
         return "chat-" + session_id
 
     async def get_chat(self, chat_id: str):
-        return SimpleNamespace(id=chat_id, user_id="u1")
+        # steer 路径需要 chat.session_id（identity key 的原料）。
+        return SimpleNamespace(
+            id=chat_id, user_id="u1", session_id=chat_id.removeprefix("chat-"),
+            last_finished_at=None,
+        )
 
     async def get_or_create_chat(self, session_id, user_id, channel):
-        return SimpleNamespace(id="chat-" + session_id, user_id="u1")
+        return SimpleNamespace(
+            id="chat-" + session_id, user_id="u1", session_id=session_id,
+            last_finished_at=None,
+        )
 
     def mark_chat_finished(self, chat_id: str) -> None:
         pass
@@ -72,6 +86,43 @@ class FakeWorkspace:
         self.channel_manager = FakeChannelManager(console)
         self.chat_manager = FakeChatManager()
         self.task_tracker = FakeTracker()
+        self.steer_runs: dict = {}
+        self.transcript_store = None
+
+
+class FakeSteerControl:
+    """宿主 SteerControl 的最小假体（qwenpaw.runtime.steer 接口子集）。"""
+
+    def __init__(self, unavailable: str | None = None, turn_id: str = "turn-1",
+                 fail_accept: bool = False) -> None:
+        self.unavailable = unavailable
+        self.turn_id = turn_id
+        self.fail_accept = fail_accept
+        self.accepted: list[tuple[str, list]] = []
+
+    async def accept(self, client_message_id: str, content: list) -> dict:
+        if self.fail_accept:
+            raise ValueError("unsupported_content")
+        self.accepted.append((client_message_id, content))
+        return {
+            "client_message_id": client_message_id,
+            "turn_id": self.turn_id,
+            "status": "accepted",
+        }
+
+
+class FakeSteerStore:
+    """transcript_store.list_steers 的最小假体：按 turn_id 存回执。"""
+
+    def __init__(self) -> None:
+        self.receipts: dict[str, list[dict]] = {}
+
+    def list_steers(self, *, session_id, turn_id=None, latest=False,
+                    include_messages=False, **_):
+        return list(self.receipts.get(turn_id or "", []))
+
+    def put(self, turn_id: str, receipt: dict) -> None:
+        self.receipts.setdefault(turn_id, []).append(receipt)
 
 
 def make_inbox() -> Inbox:
@@ -237,6 +288,237 @@ class WakeFailureFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls["n"], 1)
         self.assertGreater(sup._wake_retry_after["sess-1"], 0)
         inbox._tmp.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+def _steer_key(session_id: str = "sess-1", user_id: str = "u1") -> tuple:
+    """与宿主 workspace.py / steer 端点同源的 identity key。"""
+    from qwenpaw._session_request import session_storage_identity
+
+    return session_storage_identity(session_id, user_id, "console")
+
+
+class SteerPathTest(unittest.IsolatedAsyncioTestCase):
+    """忙时 steer 优先、拒收降级排队（0.2.2，宿主 >=2.3.1）。
+
+    对齐 pi 的 light()/steerInject 经验：
+    * steered = 宿主可靠接受（回执在途），applied 才算送达；
+    * refused（blocking_interaction 等）= "该走排队了"，不计失败；
+    * watchdog hostQueued 守卫 + 逃生门防卡死。
+    """
+
+    def setUp(self) -> None:
+        self.inbox = make_inbox()
+        self.control = FakeSteerControl()
+        self.ws = FakeWorkspace(console=FakeConsole())
+        self.ws.steer_runs = {_steer_key(): self.control}
+        self.port = QwenPawPort(self.ws, agent_id="a1")
+
+    def tearDown(self) -> None:
+        self.inbox._tmp.cleanup()
+
+    def _put_box(self, session_id: str = "sess-1", state: str = "queued",
+                 batch_wakes: int = 0) -> SessionBox:
+        """在盒子里放一个带 reminder 的会话（poll/守卫测试用）。"""
+        box = SessionBox(session_id=session_id)
+        box.reminder = Reminder(
+            state=state, count=1, queued_at="2026-12-19T00:00:00+00:00",
+            batch_wakes=batch_wakes,
+        )
+        self.inbox._boxes[session_id] = box
+        return box
+
+    async def test_steer_no_session_refused(self):
+        """会话不存在：不新建（steer 不是起轮），直接拒收。"""
+        self.assertEqual(await self.port.steer("no-such", "提醒"), "refused")
+        self.assertEqual(self.control.accepted, [])
+
+    async def test_steer_no_active_turn_refused(self):
+        """会话在但没有活跃轮（steer_runs 无 control）：no_active_turn 同义。"""
+        self.ws.steer_runs = {}  # 该会话没有任何运行中的轮
+        self.assertEqual(await self.port.steer("sess-1", "提醒"), "refused")
+
+    async def test_steer_blocking_interaction_refused(self):
+        """宿主判定不可插话（等工具确认）：拒收，不算失败。"""
+        self.control.unavailable = "blocking_interaction"
+        self.assertEqual(await self.port.steer("sess-1", "提醒"), "refused")
+        self.assertEqual(self.control.accepted, [])
+
+    async def test_steer_accepted_registers_inflight(self):
+        """接受 → steered + 在途登记（poll 轮询的原料）。"""
+        outcome = await self.port.steer("sess-1", "提醒")
+        self.assertEqual(outcome, "steered")
+        self.assertEqual(len(self.control.accepted), 1)
+        cmid, content = self.control.accepted[0]
+        self.assertTrue(cmid.startswith("a2a-"))
+        self.assertEqual(
+            content, [{"type": "text", "text": "提醒"}])
+        self.assertEqual(self.port.inflight_steers("sess-1"), 1)
+        snapshot = self.port.steer_inflight_snapshot()
+        receipt = snapshot["sess-1"][0]
+        self.assertEqual(receipt["client_message_id"], cmid)
+        self.assertEqual(receipt["turn_id"], "turn-1")
+        self.assertEqual(receipt["chat_session_id"], "sess-1")
+
+    async def test_steer_accept_validation_error_refused(self):
+        """accept 校验失败（unsupported_content）：降级拒收，不炸投递链。"""
+        self.control.fail_accept = True
+        self.assertEqual(await self.port.steer("sess-1", "提醒"), "refused")
+
+    async def test_wake_busy_prefers_steer(self):
+        """wake 撞上忙碌：steered 时不入 wake_queue（在途回执负责）。"""
+        ws = FakeWorkspace(console=FakeConsole())
+        ws.steer_runs = {_steer_key(): FakeSteerControl()}
+        tracker = FakeTrackerBusy()
+        ws.task_tracker = tracker
+        port = QwenPawPort(ws, agent_id="a1")
+        outcome = await port.wake("sess-1", "提醒")
+        self.assertEqual(outcome, "queued")          # 对外仍是 queued 语义
+        self.assertEqual(tracker.attach_calls, 1)
+        self.assertEqual(len(port.wake_queue), 0)    # 不排队：走在途轮询
+        self.assertEqual(port.inflight_steers("sess-1"), 1)
+
+    async def test_wake_busy_steer_refused_falls_back_to_queue(self):
+        """wake 撞上忙碌且 steer 被拒：照旧排队，绝不丢。"""
+        ws = FakeWorkspace(console=FakeConsole())
+        control = FakeSteerControl(unavailable="blocking_interaction")
+        ws.steer_runs = {_steer_key(): control}
+        ws.task_tracker = FakeTrackerBusy()
+        port = QwenPawPort(ws, agent_id="a1")
+        outcome = await port.wake("sess-1", "提醒")
+        self.assertEqual(outcome, "queued")
+        self.assertEqual(port.wake_queue.peek("sess-1"), "提醒")
+        self.assertEqual(control.accepted, [])
+
+    async def test_poll_applied_marks_delivered_and_spends_budget(self):
+        """回执 applied：mark_steer_delivered（delivered + 预算 +1）。"""
+        box = self._put_box(state="queued", batch_wakes=0)
+        await self.port.steer("sess-1", "提醒")
+        receipt = self.port.steer_inflight_snapshot()["sess-1"][0]
+        store = FakeSteerStore()
+        store.put("turn-1", {"client_message_id": receipt["client_message_id"],
+                             "status": "applied"})
+        self.ws.transcript_store = store
+        sup = Supervisor(self.ws, self.inbox, self.port)
+
+        await sup._poll_steers()
+
+        self.assertEqual(self.port.inflight_steers("sess-1"), 0)
+        self.assertEqual(box.reminder.state, "delivered")
+        self.assertEqual(box.reminder.batch_wakes, 1)
+        self.assertFalse(box.reminder.stall_reported)
+
+    async def test_poll_failed_falls_back_to_queue(self):
+        """回执 failed（轮末未 apply）：清在途 + 清退避，pump 会重试。"""
+        box = self._put_box(state="queued")
+        await self.port.steer("sess-1", "提醒")
+        receipt = self.port.steer_inflight_snapshot()["sess-1"][0]
+        store = FakeSteerStore()
+        store.put("turn-1", {"client_message_id": receipt["client_message_id"],
+                             "status": "failed"})
+        self.ws.transcript_store = store
+        sup = Supervisor(self.ws, self.inbox, self.port)
+        sup._steer_retry_after["sess-1"] = 999.0
+
+        await sup._poll_steers()
+
+        self.assertEqual(self.port.inflight_steers("sess-1"), 0)
+        self.assertNotIn("sess-1", sup._steer_retry_after)
+        # reminder 仍 queued：pump 下个 tick 按此刻盒子重渲染重试。
+        self.assertEqual(box.reminder.state, "queued")
+
+    async def test_poll_escape_hatch_on_stuck_accepted(self):
+        """accepted 挂超逃生门（宿主异常）：放弃守卫降级，不饿死积压。"""
+        import time as _time
+        box = self._put_box(state="queued")
+        await self.port.steer("sess-1", "提醒")
+        receipt = self.port.steer_inflight_snapshot()["sess-1"][0]
+        receipt["accepted_at"] = _time.monotonic() - 999.0  # 远超 120s
+        store = FakeSteerStore()
+        store.put("turn-1", {"client_message_id": receipt["client_message_id"],
+                             "status": "accepted"})
+        self.ws.transcript_store = store
+        sup = Supervisor(self.ws, self.inbox, self.port)
+
+        await sup._poll_steers()
+
+        self.assertEqual(self.port.inflight_steers("sess-1"), 0)
+        self.assertEqual(box.reminder.state, "queued")  # 降级排队，不是 delivered
+
+    async def test_poll_store_failure_stays_inflight(self):
+        """回执查询失败：保守按在途处理（绝不猜成 delivered）。"""
+        self._put_box(state="queued")
+        await self.port.steer("sess-1", "提醒")
+        self.ws.transcript_store = None
+        sup = Supervisor(self.ws, self.inbox, self.port)
+
+        await sup._poll_steers()
+
+        self.assertEqual(self.port.inflight_steers("sess-1"), 1)
+
+    async def test_pump_running_steered_takes_from_queue(self):
+        """pump 会话在跑：排队提醒升级为轮内注入后出队。"""
+        self._put_box(state="queued")
+        from qwenpaw_a2a_inbox.inbox import MailMessage
+        box = self.inbox._boxes["sess-1"]
+        box.messages.append(MailMessage(
+            message_id="m-1", peer="pi", from_session_id="sess-r",
+            topic="t", body="b", must_reply=False, state="pending",
+            seq=0, received_at="2026-12-19T00:00:00+00:00",
+        ))
+
+        async def running(session_id):
+            return "running"
+        self.port.status = running  # type: ignore[assignment]
+        sup = Supervisor(self.ws, self.inbox, self.port)
+        self.port.wake_queue.push("sess-1", "[a2a] 旧快照")
+        await sup._pump_wake_queue()
+
+        self.assertEqual(len(self.port.wake_queue), 0)
+        self.assertEqual(self.port.inflight_steers("sess-1"), 1)
+        self.assertEqual(len(self.control.accepted), 1)  # pump 走 port.steer 直达宿主
+        # 投递时刻重渲染：不是入队时的旧快照文本。
+        steered_text = self.control.accepted[0][1][0]["text"]
+        self.assertNotIn("旧快照", steered_text)
+        self.assertIn("a2a_inbox_fetch", steered_text)
+
+    async def test_pump_running_refused_backs_off_short(self):
+        """pump 会话在跑且 steer 被拒：5s 短退避（不是 60s wake 退避）。"""
+        self._put_box(state="queued")
+        from qwenpaw_a2a_inbox.inbox import MailMessage
+        box = self.inbox._boxes["sess-1"]
+        box.messages.append(MailMessage(
+            message_id="m-1", peer="pi", from_session_id="sess-r",
+            topic="t", body="b", must_reply=False, state="pending",
+            seq=0, received_at="2026-12-19T00:00:00+00:00",
+        ))
+        self.control.unavailable = "blocking_interaction"
+
+        async def running(session_id):
+            return "running"
+        self.port.status = running  # type: ignore[assignment]
+        sup = Supervisor(self.ws, self.inbox, self.port)
+        self.port.wake_queue.push("sess-1", "提醒")
+        await sup._pump_wake_queue()
+        first = sup._steer_retry_after["sess-1"]
+        self.assertGreater(first, 0)
+        # 退避期内不再尝试。
+        await sup._pump_wake_queue()
+        self.assertEqual(sup._steer_retry_after["sess-1"], first)
+        self.assertEqual(len(self.port.wake_queue), 1)  # 仍排队
+
+
+class FakeTrackerBusy(FakeTracker):
+    """attach_or_start 永远撞忙（is_new_run=False）的 tracker。"""
+
+    async def attach_or_start(self, chat_id, payload, stream, owner=None, on_finished=None):
+        self.attach_calls += 1
+        q: asyncio.Queue = asyncio.Queue()
+        await q.put(None)
+        return q, False
 
 
 if __name__ == "__main__":

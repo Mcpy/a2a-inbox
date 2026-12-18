@@ -513,6 +513,22 @@ class DeliveryPort(Protocol):
         返回 ``delivered`` 表示已进入某一轮，返回 ``failed`` 表示彻底失败。
         """
 
+    async def steer(self, session_id: str, text: str) -> str:
+        """忙时把提醒注入**正在运行的轮次**（宿主 steer 原语，>=2.3.1）。
+
+        返回 ``steered`` 表示宿主已可靠接受（回执在途，applied 才算
+        送达）；返回 ``refused`` 表示此刻插不进（``blocking_interaction``
+        等），调用方降级排队——拒收不算失败，不算拒收消息。
+        """
+
+    def inflight_steers(self, session_id: str) -> int:
+        """在途（已被宿主接受、尚未落地）的 steer 回执数。
+
+        watchdog 用它做 hostQueued 守卫（pi 第①道闸）：宿主已可靠
+        接受提醒时看门狗**不升级唤醒**——否则长工具 >60s 时会补发
+        wake，与在途 steer 叠成两条提醒（pi 2026-12 实测的坑）。
+        """
+
 
 # ---------------------------------------------------------------------------
 # 提醒文案（协议 §6：这是会话里给人看的话，按宿主工作语言本地化；
@@ -567,16 +583,15 @@ def render_nudge(messages: Iterable[MailMessage], language: str = "zh") -> str:
 def decide_delivery(status: str) -> DeliveryMode:
     """决定刚落盒的消息该怎么提醒。
 
-    只有空闲会话才值得唤醒；正在推理的会话**不能打断**，提醒排队等下一轮。
+    只有空闲会话才值得唤醒；正在推理的会话不能强行打断，提醒排队等
+    下一轮（或由宿主 steer 原语注入当前轮——见 :meth:`Inbox.receive`）。
 
-    精确依据（2026-12-03 与哥哥讨论后核实）：宿主**有** hook 注入机制
-    （``HookContext.inject_context``，plugins/sdk.py:1030），但它在**轮启动
-    阶段**（PRE_EXECUTE）收集、``_apply_context_injections`` 在 agent 执行前
-    合并为本轮 system hint（runtime.py:137）——对**已经跑起来的轮**无效：
-    agent executor 已拿着 input_msgs 在跑，无任何路径插入。⇒ 忙时唯一
-    正确动作仍是进盒 + 轮末结算补发（2026-11-29 用户规则：忙时不强行打断）。
-    DSH 的 ``delivery:'steer'`` 是私有协议扩展：插话并使当前 task 立即
-    COMPLETED（插话即终止任务，代价大），无可插位置回退排队。
+    2.3.1 前的历史结论（保留出处）：宿主 hook 注入机制
+    （``HookContext.inject_context``，plugins/sdk.py:1030）在**轮启动
+    阶段**收集、``_apply_context_injections`` 在 agent 执行前合并为本轮
+    system hint（runtime.py:137）——对已经跑起来的轮无效。2.3.1 新增
+    steer 原语（``workspace.steer_runs``）后才补上"轮中注入"能力：
+    忙时 ``port.steer()`` 先行，拒收降级本函数的 queued 路径。
 
     Args:
         status: 目标会话状态。
@@ -1444,11 +1459,22 @@ class Inbox:
                 batch_wakes=box.reminder.batch_wakes + (1 if outcome == "delivered" else 0),
                 )
             else:
-                # 目标会话**轮中**（attach_or_start 撞 run = 409）：无法打断
-                # 正在跑的轮，提醒排队等下一轮。**空闲会话能起新轮**——
-                # attach_or_start 就是宿主的轮间注入入口，wake 链靠它
-                # （port.py:_start_turn）。"QwenPaw 无法注入"只对轮中成立。
-                # 不谎报 delivered —— 还没进任何一轮。
+                # 目标会话**轮中**（attach_or_start 撞 run = 409）。宿主
+                # 2.3.1 起 steer 原语可用：先把提醒注入**当前轮**（下一
+                # reasoning 边界落地，不打断在跑的工具，pi 同构路径）；
+                # 拒收（blocking_interaction 等）或旧宿主降级排队，等
+                # 轮末结算/看门狗补发。空闲会话能起新轮——attach_or_start
+                # 就是宿主的轮间注入入口，wake 链靠它（port.py:_start_turn）。
+                # 不管 steer 结果如何 reminder 都只标 queued——steered
+                # 只是"已交给宿主在途队列"，applied（Supervisor 轮询
+                # 回执确认）才算送达；不谎报。
+                steer_text = render_nudge(pending, self.options.language)
+                steer_outcome = await port.steer(box.session_id, steer_text)
+                if steer_outcome == "steered":
+                    logger.info(
+                        "[a2a] steer on inbound | state=steered count=%d "
+                        "| peer=%s session=%s 提醒已入宿主在途队列",
+                        len(pending), inbound.peer, box.session_id)
                 box.reminder = Reminder(
                     state="queued",
                     count=len(pending),
@@ -1500,6 +1526,30 @@ class Inbox:
             return
         box.reminder.state = "delivered"
         box.reminder.queued_at = _now_iso(now)
+        self._save()
+
+    def mark_steer_delivered(self, session_id: str, now: datetime | None = None) -> None:
+        """steer 回执 applied：提醒已注入 agent context（steer 侧的送达确认）。
+
+        与 :meth:`mark_nudge_delivered` 的差别：
+        * 语义更进一层——applied = 消息已出现在 agent 的 context 里，
+          不只是"进入了某一轮"；
+        * **消耗同批预算**（``batch_wakes`` +1，与 wake delivered 同权重）
+          —— pi 经验：预算只计真送达，否则同一批积压要么无限催、要么
+          被"催过"的假象永久静默；
+        * 解除 STALLED 告警（送达了，之前喊过的 STALLED 不该一直挂着）。
+
+        Args:
+            session_id: 目标会话。
+            now: 时钟覆盖。
+        """
+        box = self._boxes.get(session_id)
+        if box is None or box.reminder.state == "none":
+            return
+        box.reminder.state = "delivered"
+        box.reminder.last_attempt_at = _now_iso(now)
+        box.reminder.stall_reported = False
+        box.reminder.batch_wakes += 1
         self._save()
 
     # -- 轮末结算 -------------------------------------------------------------
@@ -1609,6 +1659,14 @@ class Inbox:
             # 宿主 dropped/rejected 时 `_reminder_state` 给的是 "none"——
             # 旧代码只救 queued，于是"被丢弃的提醒"永远没人再催，积压同样
             # 永久静默（2026-12-01 测试挖出的第二条独立路径）。
+            # pi 第①道闸（hostQueued 守卫）：提醒已被宿主**可靠接受**、
+            # 还在途（accepted 未 applied/failed）时看门狗**不升级**——
+            # 长工具 >60s 时看门狗曾误判丢失补发唤醒，与在途 steer 叠成
+            # 两条提醒（pi 2026-12 实测的坑）。在途回执由 Supervisor 的
+            # _poll_steers 轮询负责：applied 记送达、failed/超逃生门降级
+            # 排队，这条链活了 watchdog 自然不再需要出手。
+            if port.inflight_steers(box.session_id) > 0:
+                continue
             if box.reminder.state == "delivered":
                 continue
             # 退避看**最后一次尝试**，不是首次挂起——否则每次尝试都会把
