@@ -46,7 +46,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from .inbox import Inbox, render_nudge
+from .inbox import Inbox, render_nudge, render_nudge_light
 from .current import current_instance
 from .protocol import SELF_PROBE_TOKEN
 
@@ -140,6 +140,7 @@ class QwenPawPort:
         wake_queue: WakeQueue | None = None,
         agent_id: str = "",
         workspace_resolver: Any = None,
+        language: str = "zh",
     ) -> None:
         self._workspace = workspace
         self._agent_id = agent_id
@@ -151,6 +152,8 @@ class QwenPawPort:
         self._console_channel: Any = None
         #: console 缓存归属的 workspace：workspace 换新即失效。
         self._console_ws: Any = None
+        #: 提醒语言（steer 轻文本渲染用；wake 快照文本由调用方渲染）。
+        self._language = language
         #: 在途 steer 回执（按会话分组）：accepted 尚未终态的登记。
         #: 结构 ``{session_id: [{client_message_id, turn_id, chat_session_id,
         #: user_id, accepted_at}, ...]}``。accepted ≠ applied——送达确认
@@ -213,7 +216,11 @@ class QwenPawPort:
         # 路径）；拒收/不支持再排队。两种结果对调用方都是 "queued"——
         # 差别只在 accepted 走在途回执轮询（applied 才算送达），排队走
         # 轮末 pump（空闲时 wake）。
-        if await self.steer(session_id, text) == "steered":
+        # 文本用形态 B（无计数通用指针）：快照计数会跨 accept→applied
+        # 窗口 stale（实测 20s+），通用文本不冒充任何事实。
+        if await self.steer(
+            session_id, render_nudge_light(self._language)
+        ) == "steered":
             return "queued"
         self._wake_queue.push(session_id, text)
         return "queued"
@@ -960,7 +967,10 @@ class Supervisor:
                 # 短退避后重试，不计失败。
                 if self._steer_retry_after.get(session_id, 0.0) > now:
                     continue
-                text = render_nudge(pending, self._inbox.options.language)
+                # 形态 B（无计数通用指针）：复核已做（上面 pending 非空），
+                # 但 steer 落地跨 accept→applied 窗口（实测 20s+），快照
+                # 计数会 stale——通用文本让 agent 自己 list 拿实时全貌。
+                text = render_nudge_light(self._inbox.options.language)
                 outcome = await self._port.steer(session_id, text)
                 if outcome == "steered":
                     self._port.wake_queue.take(session_id)

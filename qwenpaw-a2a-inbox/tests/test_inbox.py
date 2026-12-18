@@ -638,21 +638,29 @@ class TestSteerDelivery(InboxTestBase):
     * 在途 steer 让 watchdog 跳过升级（hostQueued 守卫，防双提醒）。
     """
 
-    async def test_busy_steer_accepted_keeps_queued_not_delivered(self) -> None:
-        """忙时 steer 被接受：reminder 仍 queued（诚实——还没进 context）。"""
+    async def test_busy_steer_accepted_mode_nudge_reminder_queued(self) -> None:
+        """忙时 steer 被接受：回执 mode=nudge（已交宿主原语），reminder 仍
+        queued（内部诚实——还没进 context，applied 才算送达）。"""
         port = FakePort(status="running", steer_outcome="steered")
         ack = await self.inbox.receive(
             _inbound(message_id="st-1", peer="peer-b", body="正文"), port, self.now,
         )
-        self.assertEqual(ack.mode, "queued")
+        # 回执档位按回执时刻事实定档（协议 docs 澄清）：已交宿主轮内
+        # 注入原语 = nudge；applied 是异步终态，回执不等待。
+        self.assertEqual(ack.mode, "nudge")
         self.assertTrue(ack.delivered)              # 落盒成功的语义不变
         box = self.inbox._boxes["sess-local"]
         self.assertEqual(box.reminder.state, "queued")
         self.assertEqual(box.reminder.batch_wakes, 0)  # 没送达，不烧预算
         self.assertEqual(len(port.steers), 1)
-        # 投递时刻渲染：提醒带计数快照，不带正文。
-        self.assertIn("1 条待处理", port.steers[0][1])
+        # 形态 B（无计数通用指针，三端统一措辞）：不冒充任何快照——
+        # 无 peer/主题/计数/正文，agent 自己 list 拿实时全貌。
+        self.assertEqual(
+            port.steers[0][1],
+            "[a2a] 消息盒有新消息 → a2a_inbox_list 查看后取件处理")
         self.assertNotIn("正文", port.steers[0][1])
+        self.assertNotIn("peer-b", port.steers[0][1])
+        self.assertNotIn("1 条", port.steers[0][1])
 
     async def test_busy_steer_refused_falls_back_to_queue(self) -> None:
         """忙时 steer 被拒：降级排队，与升级前行为一致。"""
@@ -710,6 +718,43 @@ class TestSteerDelivery(InboxTestBase):
         box.reminder.state = "none"                  # 无挂账
         self.inbox.mark_steer_delivered("sess-local")
         self.assertEqual(box.reminder.state, "none")
+
+
+class TestSteerLightText(InboxTestBase):
+    """形态 B 轻提醒文本（三端统一措辞，pi r50 起用户确认的 B 方案）。
+
+    steer 的 accept→applied 窗口实测可达 20s+（工具边界等待），任何
+    peer/主题/计数快照落地时都可能 stale；形态 B 不做事实断言，永不
+    stale。wake 保留形态 A 快照（accept 即起轮，窗口极小）。
+    """
+
+    async def test_light_text_is_fixed_pointer_no_snapshot(self) -> None:
+        from qwenpaw_a2a_inbox.inbox import render_nudge_light
+
+        zh = render_nudge_light("zh")
+        self.assertEqual(
+            zh, "[a2a] 消息盒有新消息 → a2a_inbox_list 查看后取件处理")
+        en = render_nudge_light("en")
+        self.assertEqual(
+            en, "[a2a] New messages in your inbox -> run a2a_inbox_list, "
+                "then fetch and handle")
+        # 未知语言回退 zh。
+        self.assertEqual(render_nudge_light("xx"), zh)
+        # 无任何快照成分（不是 render_nudge 的输入，连 pending 都不接）。
+        for text in (zh, en):
+            self.assertNotIn("条待处理", text)
+            self.assertNotIn("pending (", text)
+            self.assertNotIn("需回复", text)
+
+    async def test_wake_keeps_snapshot_text(self) -> None:
+        """wake 路径不动：仍是形态 A 快照（带 peer/主题/计数）。"""
+        port = FakePort(status="idle")
+        await self.inbox.receive(
+            _inbound(message_id="wk-1", peer="peer-b", body="正文"), port, self.now,
+        )
+        self.assertEqual(len(port.wakes), 1)
+        self.assertIn("peer-b", port.wakes[0][1])      # 快照带 peer
+        self.assertIn("1 条待处理", port.wakes[0][1])   # 快照带计数
 
 
 if __name__ == "__main__":

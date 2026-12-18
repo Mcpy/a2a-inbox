@@ -72,12 +72,18 @@ SUSPEND_REASONS: tuple[str, ...] = (
     "no-reply-3x", "reply-failed-3x", "session-gone", "expired",
 )
 
-#: 投递档位。
+#: 投递档位（**回执时刻的事实定档**，协议 docs「nudge vs queued 回执时刻
+#: 判定」2026-12-19 澄清）：
 #:
-#: * ``nudge-wake`` —— 目标会话空闲，已唤醒。
-#: * ``queued``      —— 目标会话在跑（QwenPaw 无法注入），提醒已排队待下一轮。
-#: * ``duplicate``   —— 重放，消息此前已落盒。
-DeliveryMode = Literal["nudge-wake", "queued", "duplicate"]
+#: * ``nudge-wake`` —— 目标会话空闲，已唤醒（起轮路径）。
+#: * ``nudge``      —— 提醒已交给宿主**轮内注入原语**：steer accepted 在途
+#:                    （applied 是异步终态，回执不得等待它）。
+#: * ``queued``     —— 提醒**仅在插件侧排队**（steer 被拒降级，等轮末补发）。
+#: * ``duplicate``  —— 重放，消息此前已落盒。
+#:
+#: 内部提醒状态机（accepted=queued / applied=delivered）更严的分层是
+#: 实现内政，不外溢到回执档位。
+DeliveryMode = Literal["nudge-wake", "nudge", "queued", "duplicate"]
 
 #: 提醒自身的状态。
 ReminderState = Literal["none", "queued", "delivered"]
@@ -549,6 +555,31 @@ _NUDGE_TEMPLATES: dict[str, dict[str, str]] = {
         "tail_plain": "Inbox: {count} pending -> a2a_inbox_fetch",
     },
 }
+
+#: steer（轮内注入）专用：**无计数通用指针文本**（协议 docs「提醒渲染
+#: 形态 B」）。accept→applied 的窗口实测可达 20s+（工具越长越大），期间
+#: 盒子可能又来一条/被取走——任何计数快照落地时都可能 stale。形态 B 不做
+#: 任何事实断言（不说 peer、不说数量），只指向 list/fetch 工具，agent 自
+#: 取实时全貌，**不可能 stale**。措辞沿用 pi 现行文本（r50 起用户确认过的
+#: B 方案），三端统一：steer=形态 B，wake=形态 A（快照，accept 即起轮
+#: 窗口极小）。投递前复核盒子的动作照旧保留（复核 ≠ 渲染计数）。
+_LIGHT_NUDGE_TEMPLATES: dict[str, str] = {
+    "zh": "[a2a] 消息盒有新消息 → a2a_inbox_list 查看后取件处理",
+    "en": "[a2a] New messages in your inbox -> run a2a_inbox_list, "
+          "then fetch and handle",
+}
+
+
+def render_nudge_light(language: str = "zh") -> str:
+    """渲染 steer 用的轻提醒（形态 B：无计数通用指针）。
+
+    Args:
+        language: ``zh`` 或 ``en``；未知语言回退到 ``zh``。
+
+    Returns:
+        固定通用文本（无 peer/主题/计数——不是快照，没有 stale 概念）。
+    """
+    return _LIGHT_NUDGE_TEMPLATES.get(language, _LIGHT_NUDGE_TEMPLATES["zh"])
 
 
 def render_nudge(messages: Iterable[MailMessage], language: str = "zh") -> str:
@@ -1467,10 +1498,16 @@ class Inbox:
                 # 就是宿主的轮间注入入口，wake 链靠它（port.py:_start_turn）。
                 # 不管 steer 结果如何 reminder 都只标 queued——steered
                 # 只是"已交给宿主在途队列"，applied（Supervisor 轮询
-                # 回执确认）才算送达；不谎报。
-                steer_text = render_nudge(pending, self.options.language)
+                # 回执确认）才算送达；不谎报。文本用形态 B（无计数通用
+                # 指针）：accept→applied 窗口可达 20s+，快照计数会 stale；
+                # 复核已由落盒语义保证（刚落盒，pending ≥ 1）。
+                steer_text = render_nudge_light(self.options.language)
                 steer_outcome = await port.steer(box.session_id, steer_text)
                 if steer_outcome == "steered":
+                    # 回执档位按**回执时刻事实**定档（协议 docs 澄清）：
+                    # 已交给宿主轮内注入原语 = nudge（applied 异步终态，
+                    # 回执不等待）；仅插件侧排队才是 queued。
+                    mode = "nudge"
                     logger.info(
                         "[a2a] steer on inbound | state=steered count=%d "
                         "| peer=%s session=%s 提醒已入宿主在途队列",

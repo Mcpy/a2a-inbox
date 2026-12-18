@@ -783,7 +783,9 @@ class A2aInboxPlugin:
                 recovered["returned"],
                 recovered["suspended"],
             )
-        port = QwenPawPort(workspace, agent_id=agent_id)
+        port = QwenPawPort(
+            workspace, agent_id=agent_id, language=config.language,
+        )
         runtime = AgentRuntime(agent_id, workspace, inbox, port, config)
         self._runtimes[agent_id] = runtime
 

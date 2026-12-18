@@ -487,10 +487,11 @@ class SteerPathTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.port.wake_queue), 0)
         self.assertEqual(self.port.inflight_steers("sess-1"), 1)
         self.assertEqual(len(self.control.accepted), 1)  # pump 走 port.steer 直达宿主
-        # 投递时刻重渲染：不是入队时的旧快照文本。
+        # 形态 B（无计数通用指针）：不用入队快照，也不冒充任何计数。
         steered_text = self.control.accepted[0][1][0]["text"]
         self.assertNotIn("旧快照", steered_text)
-        self.assertIn("a2a_inbox_fetch", steered_text)
+        self.assertIn("a2a_inbox_list", steered_text)
+        self.assertNotIn("1 条", steered_text)
 
     async def test_pump_running_refused_backs_off_short(self):
         """pump 会话在跑且 steer 被拒：5s 短退避（不是 60s wake 退避）。"""
