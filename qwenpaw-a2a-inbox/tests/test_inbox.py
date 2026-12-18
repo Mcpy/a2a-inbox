@@ -757,6 +757,29 @@ class TestSteerLightText(InboxTestBase):
         self.assertIn("1 条待处理", port.wakes[0][1])   # 快照带计数
 
 
+    async def test_steer_inflight_window_two_more_inbounds_no_double(self) -> None:
+        """steer 在途窗口内两条消息进来：只有一条提醒，不重复。
+
+        2026-12-04 DSH 侧真实事故的同型场景（steer 在途等工具返回 +
+        又追加提醒 → 两条排队）。四道闸联防：
+        ① receive 同批合并——后到的消息走"只更新计数"分支，不重复投递；
+        ② watchdog hostQueued 守卫——inflight>0 时不升级唤醒；
+        ③ steered 不入 wake_queue——pump 无料可发；
+        ④ 预算只计 delivered——没送达不烧 batch_wakes。
+        """
+        port = FakePort(status="running", steer_outcome="steered")
+        await self.inbox.receive(_inbound(message_id="sA"), port, self.now)
+        await self.inbox.receive(_inbound(message_id="sB"), port, _t(self.now, 5))
+        await self.inbox.receive(_inbound(message_id="sC"), port, _t(self.now, 10))
+        # watchdog 超窗（1s 阈值过 35s）仍被守卫拦住。
+        self.assertEqual(await self.inbox.watchdog(port, _t(self.now, 35)), [])
+        self.assertEqual(len(port.steers), 1)      # 只有首条触发 steer
+        self.assertEqual(len(port.wakes), 0)       # 无第二次提醒动作
+        box = self.inbox._boxes["sess-local"]
+        self.assertEqual((box.reminder.state, box.reminder.count), ("queued", 3))
+        self.assertEqual(box.reminder.batch_wakes, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
