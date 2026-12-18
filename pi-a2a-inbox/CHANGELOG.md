@@ -3,7 +3,7 @@
 All notable changes to `@m-cpy/pi-a2a-inbox` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); versions match `package.json`.
 
-## [Unreleased]
+## [0.6.2] - 2026-12-19
 
 ### Added
 - **hostQueued guard escape hatch** (`STEER_ESCAPE_MS` = 120s, fixed constant; borrowed from qwenpaw `STEER_ESCAPE_S` after the 2026-12-19 steer interop exchange): the r51 guard (host reliably queued a steer/followUp reminder → watchdog never escalates, preventing duplicate reminders during long tools) had no timeout — a stuck host (dead turn, unreachable drain point, lost settle) turned the guard into an accomplice starving the backlog, with the STALLED alarm observing but never self-healing. Now `watchdogTick` measures the age of the accepted reminder from `injectedAt`: over 120s it force-clears `hostQueued`, logs a WARNING (`hostQueued ESCAPED … age=…s`), bumps the new `counters.hostEscapes` (old ledgers backfilled to 0; also surfaced in the STALLED dump), and falls through to the normal aging checks so the same tick can escalate. Trade-off (same as qwenpaw's): a late host drain costs at most one duplicate reminder — better than a starved backlog. The guard re-arms naturally after each escalation (fresh `injectedAt`).
@@ -13,8 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions mat
 - `m19-failclosed-auth-test.mjs`: permanent regression for the zero-credential / per-peer-only / missing-secret edge cases (real Envelope, ephemeral ports) plus WWW-Authenticate shape and AgentCard bearer declaration.
 
 ### Notes
-- `ENGINE_VERSION` bumped to `0.6.1-r55`.
-- Version/release decision (e.g. a 0.6.2 npm sync of the packaged README/SKILL) is left to the user; not forced by this change.
+- `ENGINE_VERSION` bumped to `0.6.2-r55`; released as `@m-cpy/pi-a2a-inbox@0.6.2`.
+- Live-verified on the pi production instance (deploy sync `4ebf853`, restart to r55, 2026-12-19): scenario A (30s tool + mid-tool probe → steer drained at the tool boundary, `injectedAt` == probe `receivedAt` to the millisecond, no false escape) and scenario B (300s tool → ESCAPED at accept+123.2s watchdog tick, escalation followUp, late drain at the tool boundary, `escapedAt` cleared by `markDelivered` on drain, one structural empty turn — the measured trade-off cost). Cross-checked with qwenpaw (A/B send receipts both `mode:"nudge"`).
 
 ## [0.6.1] - 2026-12-17
 
