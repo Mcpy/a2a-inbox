@@ -1032,6 +1032,15 @@ class Supervisor:
                         "reason=%s | 宿主未 apply，降级排队重试",
                         session_id, cmid, reason or "-",
                     )
+                    # pi merge 评审跟进①：steered 路径**不入 wake_queue**
+                    # （出队发生在 accept 成功那一刻），所以 failed 后的
+                    # 恢复不能只指望 end_turn/watchdog——主动 push 一条
+                    # 占位，下一 tick 的 pump 会按此刻盒子重新渲染重试
+                    # （running 就地再 steer / idle 直接 wake），比等
+                    # 轮末结算快最多一整个 watchdog 窗口。占位文本不会
+                    # 冒充事实：pump 复核 pending 后用**当前状态**渲染，
+                    # 空盒则作废（快照纪律见 _pump_wake_queue）。
+                    self._port.wake_queue.push(session_id, "[a2a] steer retry")
                 elif age > STEER_ESCAPE_S:
                     self._port.steer_inflight_remove(session_id, cmid)
                     self._steer_retry_after.pop(session_id, None)

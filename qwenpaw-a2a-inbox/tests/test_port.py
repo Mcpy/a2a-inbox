@@ -432,6 +432,10 @@ class SteerPathTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sess-1", sup._steer_retry_after)
         # reminder 仍 queued：pump 下个 tick 按此刻盒子重渲染重试。
         self.assertEqual(box.reminder.state, "queued")
+        # pi merge 评审跟进①：steered 不入 wake_queue，failed 后必须主动
+        # push 占位——下一 tick pump 立即重试（running 就地再 steer / idle
+        # 直接 wake），不靠 end_turn/watchdog 慢恢复。
+        self.assertEqual(len(self.port.wake_queue), 1)
 
     async def test_poll_escape_hatch_on_stuck_accepted(self):
         """accepted 挂超逃生门（宿主异常）：放弃守卫降级，不饿死积压。"""
