@@ -39,9 +39,11 @@ static URL peers (no discovery daemon)
 
 ### Trust model
 
-- The shared `workspaceSecret` is only an **anonymous entry** (`_shared`); it does **not** produce a peer identity.
+- **Fail-closed inbound auth — no open mode.** Every inbound JSON-RPC request must carry a valid, non-empty Bearer token: a per-peer inbound token, or an explicitly configured shared `workspaceSecret`. With no credentials configured, or a missing/empty/unknown token, the answer is always **401 + `WWW-Authenticate: Bearer` + `-32041`** — never an open fallback. Config loading itself requires a non-empty `workspaceSecret`; an unconfigured engine does not even listen.
+- The shared `workspaceSecret` is only an **anonymous entry** (`_shared`); it authenticates but does **not** produce a peer identity.
 - Real communication uses **per-peer dedicated tokens**. One credential must map to exactly one peer.
 - **B rule (I6):** if one inbound credential maps to **more than one** peer, requests carrying it are **always 401 + -32041** — not first-wins, not "log and accept". Enforced at save (reject), load (warn naming both peers), and runtime (401).
+- The **AgentCard is public** for discovery and declares the Bearer requirement (`securitySchemes` + `securityRequirements`); `GET` card/health are the only unauthenticated endpoints (read-only, no state change).
 - Bind is LAN-oriented; for cross-internet use put agents behind a VPN.
 
 ## Install
@@ -170,7 +172,7 @@ Counters: `recv/dup/returned/wakeQueued/wakeFail/susp.*/lastInbound/lastClaim/la
 ## Tests
 
 ```bash
-bash scripts/run-v3-tests.sh   # m2 sessions / m10 inbox / m11 envelope / m13 single-writer / m14 wake honesty / m15 crash recovery / m16 newSession ghost regression / m17 current_session contract / m18 multi-session binding
+bash scripts/run-v3-tests.sh   # m2 sessions / m10 inbox / m11 envelope / m13 single-writer / m14 wake honesty / m15 crash recovery / m16 newSession ghost regression / m17 current_session contract / m18 multi-session binding / m19 fail-closed auth
 bash scripts/typecheck.sh
 ```
 

@@ -3,7 +3,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 fail=0
-for t in m2-worker-test m10-inbox-test m11-envelope-test m13-rpc-singlewriter-test m14-wake-honesty-test m15-crash-recovery-test m16-newsession-real-test m17-current-session-test m18-multi-session-binding-test; do
+for t in m2-worker-test m10-inbox-test m11-envelope-test m13-rpc-singlewriter-test m14-wake-honesty-test m15-crash-recovery-test m16-newsession-real-test m17-current-session-test m18-multi-session-binding-test m19-failclosed-auth-test; do
   echo "▶ $t"
   node "scripts/$t.mjs" || fail=1
 done

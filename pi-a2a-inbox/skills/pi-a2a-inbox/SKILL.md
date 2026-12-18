@@ -55,6 +55,7 @@ description: A2A peer collaboration for pi — send messages to named peers, rep
 
 ## 约定与护栏
 
+- **入站鉴权 fail-closed，无开放模式**：每笔入站 JSON-RPC 必须带有效非空 Bearer（per-peer 入站 token，或显式配置的共享 workspaceSecret）；未配置凭据/缺失/空/未知 token 一律 **401 + WWW-Authenticate: Bearer + -32041**，绝不放行。共享 secret 只认证、不指名（匿名 `_shared`）；AgentCard 可公开发现并声明 bearer 要求（card/health 是唯一免鉴权的只读端点）。
 - **per-peer 专属 token**，不横跨多 peer；一对专属 peer 可显式对称复用（泄露=双向，UI 明示）。共享 workspaceSecret 进来只算匿名 `_shared`，不产生 peer 身份。
 - 入站一律 pending；同批最多催 3 次真送达即停或转挂起（不无限唤醒）。
 - 挂起 reason：`no-reply-3x` / `reply-failed-3x` / `session-gone` / `expired`。挂起消息须用户指示才 drop。

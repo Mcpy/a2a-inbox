@@ -3,6 +3,15 @@
 All notable changes to `@m-cpy/pi-a2a-inbox` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); versions match `package.json`.
 
+## [Unreleased]
+
+### Added
+- **Fail-closed inbound auth documentation** (three-party audit, DSH awesome-dsh-plugin PR #23962 background): README Trust model and SKILL.md now state explicitly — no open mode; every inbound JSON-RPC request needs a valid non-empty Bearer (per-peer inbound token or explicitly configured shared `workspaceSecret`); no credentials / missing / empty / unknown token → always 401 + `WWW-Authenticate: Bearer` + `-32041`; the shared secret authenticates but never names a peer (`_shared`); AgentCard is public for discovery and declares the Bearer requirement. No code-logic change — the implementation was already fail-closed (verified by live probes and isolated edge-case tests).
+- `m19-failclosed-auth-test.mjs`: permanent regression for the zero-credential / per-peer-only / missing-secret edge cases (real Envelope, ephemeral ports) plus WWW-Authenticate shape and AgentCard bearer declaration.
+
+### Notes
+- Version/release decision (e.g. a 0.6.2 npm sync of the packaged README/SKILL) is left to the user; not forced by this change.
+
 ## [0.6.1] - 2026-12-17
 
 ### Fixed
