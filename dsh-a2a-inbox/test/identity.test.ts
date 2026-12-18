@@ -42,7 +42,7 @@ test('a learned address is used only when no credential names a peer', () => {
   assert.equal(verdict.peer, 'pi');
 });
 
-test('open mode may learn an address from a roster-verified claim, once', () => {
+test('a roster-verified claim may learn an address on the defensive path, once', () => {
   const verdict = attributePeer({ claimed: 'pi', remote: '192.168.2.12:41000', roster, byAddress: new Map() });
   assert.equal(verdict.peer, 'pi');
   assert.deepEqual(verdict.bind, { address: '192.168.2.12', name: 'pi' });

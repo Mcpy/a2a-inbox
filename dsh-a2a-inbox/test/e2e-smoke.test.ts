@@ -32,6 +32,7 @@ const server = new A2AServer({
   },
   peerName: 'dsh',
   hasLiveSession: () => true,
+  authToken: 'e2e-token',
 });
 
 /** Inbox extension metadata for one wire message. */
@@ -74,7 +75,7 @@ server.setBaseUrl(base);
 
 try {
   // 1. Client discovers the card over the wire.
-  const client = await A2AClient.connect(base);
+  const client = await A2AClient.connect(base, { bearerToken: 'e2e-token' });
   console.log('card.name =', client.card.name);
   console.log('endpoint  =', client.endpointUrl);
   console.log('skill     =', client.card.skills?.[0]?.id);

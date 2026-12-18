@@ -2,9 +2,11 @@
  * Inbound peer attribution.
  *
  * Identity comes from the credential, never from the message body: a per-peer
- * bearer token says exactly who is calling. The remaining paths exist only for
- * hosts that run without per-peer tokens (open mode, or a single shared
- * secret) and are deliberately conservative — see the spoof note below.
+ * bearer token says exactly who is calling. The remaining paths are defensive
+ * attribution for callers that supply no credential context; the HTTP entry
+ * is fail-closed (it requires a configured Bearer), so they are not reachable
+ * without an explicit server-side test hook. They stay conservative — see the
+ * spoof note below.
  */
 /** Who a request turned out to be, plus any address binding worth learning. */
 export interface PeerAttribution {

@@ -79,7 +79,11 @@ export interface PersistedServerConfig {
     agentDescription?: string;
     agentVersion?: string;
     endpointPath?: string;
-    /** Optional shared bearer token protecting the inbound /a2a endpoint. */
+    /**
+     * Optional shared bearer token (anonymous entry). Inbound JSON-RPC is
+     * fail-closed: absent means only per-peer tokens admit requests; there is no
+     * open mode.
+     */
     authToken?: string;
     /**
      * Per-peer inbound tokens: token → peer name. A bearer is an identity, so it

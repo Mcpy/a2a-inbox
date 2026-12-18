@@ -157,10 +157,22 @@ test('a2a_send omits contextId unless the caller names a session', async () => {
 
 // ── inbound server (no webServer service) ──────────────────────────────────
 
+/** Bearer configured on the default test server; the endpoint is fail-closed. */
+const TEST_BEARER = 'test-inbound-token';
+
 /** Minimal JSON-RPC helper for the server tests below. */
-async function callRpc(server: A2AServer, method: string, params: Record<string, unknown>): Promise<any> {
+async function callRpc(
+  server: A2AServer,
+  method: string,
+  params: Record<string, unknown>,
+  bearer: string | undefined = TEST_BEARER,
+): Promise<any> {
   const res = await server.handle(
-    { method: 'POST', url: '/a2a' },
+    {
+      method: 'POST',
+      url: '/a2a',
+      ...(bearer === undefined ? {} : { headers: { authorization: `Bearer ${bearer}` } }),
+    },
     JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
   );
   return JSON.parse(res.body);
@@ -205,6 +217,7 @@ function makeMailServer(extra: Record<string, unknown> = {}) {
     inboxPort: port,
     peerName: 'pi',
     hasLiveSession: () => true,
+    peerTokens: { [TEST_BEARER]: 'pi' },
     ...extra,
   } as never);
   return { server, inbox, port };
@@ -339,6 +352,7 @@ test('a server without a inbox refuses instead of accepting work nobody reads', 
     agentName: 'T',
     agentDescription: 'T',
     agentVersion: '1.0.0',
+    authToken: TEST_BEARER,
   });
   const res = await callRpc(server, 'SendMessage', {
     message: { messageId: 'nomail-1', role: 'ROLE_USER', contextId: 's1', parts: [{ text: 'hi' }], metadata: extMeta() },
@@ -384,6 +398,7 @@ test('a running session is nudged quietly, never woken', async () => {
     inboxPort: port,
     peerName: 'pi',
     hasLiveSession: () => true,
+    authToken: TEST_BEARER,
   } as never);
   const res = await callRpc(server, 'SendMessage', {
     message: { messageId: 'run-1', role: 'ROLE_USER', contextId: 's1', parts: [{ text: 'x' }], metadata: extMeta() },
@@ -399,9 +414,10 @@ test('A2AServer returns TASK_NOT_FOUND for missing task', async () => {
     agentName: 'T',
     agentDescription: 'T',
     agentVersion: '1.0.0',
+    authToken: TEST_BEARER,
   });
   const res = await server.handle(
-    { method: 'POST', url: '/a2a' },
+    { method: 'POST', url: '/a2a', headers: { authorization: `Bearer ${TEST_BEARER}` } },
     JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'GetTask', params: { id: 'nope' } }),
   );
   const json = JSON.parse(res.body);
@@ -412,7 +428,7 @@ test('SendStreamingMessage yields exactly one receipt for a inbox delivery', asy
   const { server } = makeMailServer();
   const frames: string[] = [];
   const streamRes = await server.handleStream(
-    { method: 'POST', url: '/a2a' },
+    { method: 'POST', url: '/a2a', headers: { authorization: `Bearer ${TEST_BEARER}` } },
     JSON.stringify({
       jsonrpc: '2.0',
       id: 3,
@@ -588,20 +604,56 @@ test('A2AServer with authToken returns 401 on missing/incorrect token', async ()
   assert.ok(Array.isArray(card.securityRequirements) && card.securityRequirements[0]?.schemes?.bearerAuth);
 });
 
-test('A2AServer without authToken does not require auth', async () => {
+test('A2AServer with no credentials rejects every JSON-RPC request (fail-closed)', async () => {
   const server = new A2AServer({
     baseUrl: 'http://127.0.0.1:3080',
     agentName: 'T',
     agentVersion: '1.0.0',
     execute: async () => ({ messageId: 'm', role: 'ROLE_AGENT', parts: [{ text: 'ok' }] }),
   });
-  const res = await server.handle(
-    { method: 'POST', url: '/a2a' },
-    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'SendMessage', params: { message: { role: 'ROLE_USER', parts: [{ text: 'hi' }] } } }),
+  const rpc = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'SendMessage',
+    params: { message: { messageId: 'm', role: 'ROLE_USER', parts: [{ text: 'hi' }] } },
+  });
+  const missing = await server.handle({ method: 'POST', url: '/a2a' }, rpc);
+  assert.equal(missing.status, 401);
+  assert.equal(JSON.parse(missing.body).error.code, -32041);
+  assert.equal(missing.headers?.['WWW-Authenticate'], 'Bearer');
+  const invalid = await server.handle(
+    { method: 'POST', url: '/a2a', headers: { authorization: 'Bearer anything' } },
+    rpc,
   );
-  assert.equal(res.status, 200);
+  assert.equal(invalid.status, 401);
+  // Discovery stays public and always declares that RPC requires a bearer.
   const card = JSON.parse((await server.handle({ method: 'GET', url: '/.well-known/agent-card.json' })).body);
-  assert.equal(card.securitySchemes, undefined);
+  assert.equal(card.securitySchemes?.bearerAuth?.scheme, 'bearer');
+  assert.ok(card.securityRequirements?.[0]?.schemes?.bearerAuth);
+});
+
+test('per-peer tokens alone gate the endpoint; missing/unknown tokens get 401', async () => {
+  const server = new A2AServer({
+    baseUrl: 'http://127.0.0.1:3080',
+    agentName: 'T',
+    agentVersion: '1.0.0',
+    peerTokens: { 'peer-token': 'pi' },
+    execute: async () => ({ messageId: 'm', role: 'ROLE_AGENT', parts: [{ text: 'ok' }] }),
+  });
+  const rpc = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'SendMessage',
+    params: { message: { messageId: 'm', role: 'ROLE_USER', parts: [{ text: 'hi' }] } },
+  });
+  const send = (authorization?: string) =>
+    server.handle(
+      { method: 'POST', url: '/a2a', ...(authorization ? { headers: { authorization } } : {}) },
+      rpc,
+    );
+  assert.equal((await send()).status, 401, 'no token is never admitted');
+  assert.equal((await send('Bearer not-a-peer')).status, 401, 'unknown token is refused');
+  assert.equal((await send('Bearer peer-token')).status, 200, 'a configured peer token is admitted');
 });
 
 test('A2AServer authToken protects SSE streaming too', async () => {
@@ -757,7 +809,7 @@ test('executor.openSession opens a session and disposeAll releases it', async ()
   assert.equal(calls.disposed, 1, 'the host must not leak the agent it opened');
 });
 
-test('A2AServer.setAuthToken gates and ungates the endpoint at runtime', async () => {
+test('A2AServer.setAuthToken toggles the shared entry without opening the endpoint', async () => {
   const server = new A2AServer({
     baseUrl: 'http://127.0.0.1:3080',
     agentName: 'T', agentDescription: 'T', agentVersion: '1.0.0',
@@ -765,25 +817,26 @@ test('A2AServer.setAuthToken gates and ungates the endpoint at runtime', async (
   });
   const rpc = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'SendMessage', params: { message: { role: 'ROLE_USER', parts: [{ text: 'hi' }] } } });
 
-  // initially open
+  // No credentials configured → fail-closed (there is no open mode).
   assert.equal(server.authConfigured, false);
-  assert.equal((await server.handle({ method: 'POST', url: '/a2a' }, rpc)).status, 200);
+  assert.equal((await server.handle({ method: 'POST', url: '/a2a' }, rpc)).status, 401);
+  let card = JSON.parse((await server.handle({ method: 'GET', url: '/.well-known/agent-card.json' })).body);
+  assert.ok(card.securitySchemes?.bearerAuth?.scheme === 'bearer');
 
-  // set a token → now gated, card advertises the scheme
+  // Set the shared anonymous entry → that token is admitted.
   server.setAuthToken('live-secret');
   assert.equal(server.authConfigured, true);
   assert.equal((await server.handle({ method: 'POST', url: '/a2a' }, rpc)).status, 401);
   assert.equal((await server.handle({ method: 'POST', url: '/a2a', headers: { authorization: 'Bearer live-secret' } }, rpc)).status, 200);
-  let card = JSON.parse((await server.handle({ method: 'GET', url: '/.well-known/agent-card.json' })).body);
-  assert.ok(card.securitySchemes?.bearerAuth?.scheme === 'bearer');
 
-  // clear it → open again, scheme withdrawn
+  // Clearing the shared entry closes that entry; it does NOT reopen the endpoint.
   server.setAuthToken(undefined);
   assert.equal(server.authConfigured, false);
-  assert.equal((await server.handle({ method: 'POST', url: '/a2a' }, rpc)).status, 200);
+  assert.equal((await server.handle({ method: 'POST', url: '/a2a' }, rpc)).status, 401);
+  assert.equal((await server.handle({ method: 'POST', url: '/a2a', headers: { authorization: 'Bearer live-secret' } }, rpc)).status, 401);
   card = JSON.parse((await server.handle({ method: 'GET', url: '/.well-known/agent-card.json' })).body);
-  assert.equal(card.securitySchemes, undefined);
-  assert.equal(card.securityRequirements, undefined);
+  assert.equal(card.securitySchemes?.bearerAuth?.scheme, 'bearer');
+  assert.ok(card.securityRequirements?.[0]?.schemes?.bearerAuth);
 });
 
 test('dashboard set-server-auth forwards the token to the hook', async () => {

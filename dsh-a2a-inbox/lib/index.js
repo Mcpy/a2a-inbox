@@ -2131,21 +2131,17 @@ var A2AServer = class {
 		}));
 	}
 	/**
-	* Set or clear the shared bearer token that gates the inbound endpoint at
-	* runtime. Rebuilds the AgentCard so the `bearerAuth` security scheme is
-	* advertised (token set) or withdrawn (token cleared); `authorized()` reads
-	* `options.authToken` on each request, so the gate flips immediately. Pass
-	* `undefined` or an empty string to disable token gating.
+	* Set or clear the shared bearer token (anonymous entry) at runtime.
+	* `authorized()` reads `options.authToken` on each request, so the shared
+	* entry opens/closes immediately. Clearing this does NOT open the endpoint:
+	* requests must still present a configured per-peer token, and with none
+	* configured every RPC stays 401. The AgentCard keeps advertising
+	* `bearerAuth` because inbound RPC is always bearer-gated.
 	*/
 	setAuthToken(token) {
 		this.options.authToken = token && token.length > 0 ? token : void 0;
-		if (this.options.authToken) applyAuthScheme(this.card, this.options.authToken);
-		else {
-			delete this.card.securitySchemes;
-			delete this.card.securityRequirements;
-		}
 	}
-	/** Whether the inbound endpoint is currently token-gated. */
+	/** Whether the shared anonymous-entry token is configured. */
 	get authConfigured() {
 		return Boolean(this.options.authToken);
 	}
@@ -2193,7 +2189,6 @@ var A2AServer = class {
 			protocolVersion: "1.0"
 		};
 		const skills = this.options.skills ?? [];
-		const token = this.options.authToken;
 		const card = {
 			name: this.options.agentName,
 			description: this.options.agentDescription,
@@ -2222,11 +2217,11 @@ var A2AServer = class {
 			skills,
 			...this.options.iconUrl ? { iconUrl: this.options.iconUrl } : {}
 		};
-		applyAuthScheme(card, token);
+		applyAuthScheme(card);
 		return card;
 	}
 	/**
-	* True when the request carries the configured bearer token. Public wrapper
+	* True when the request carries a configured bearer (per-peer or shared). Public wrapper
 	* for transports that must decide response headers/status BEFORE streaming
 	* frames — see index.ts's SSE branch, which must send `content-type:
 	* text/event-stream` + CORS headers before the first `res.write()`, and
@@ -2235,9 +2230,13 @@ var A2AServer = class {
 	checkAuth(req) {
 		return this.authorized(req);
 	}
-	/** True when the request carries a configured bearer token. */
+	/**
+	* Fail-closed inbound gate: a request is admitted only when it presents a
+	* configured Bearer — a per-peer token from `peerTokens` or, when explicitly
+	* configured, the shared `authToken`. No credentials configured → every RPC
+	* is rejected (no open mode).
+	*/
 	authorized(req) {
-		if (!this.options.authToken) return true;
 		return this.bearerPeer(req) !== void 0;
 	}
 	/**
@@ -2644,12 +2643,11 @@ var A2AServer = class {
 	}
 };
 /**
-* Advertise the `bearerAuth` HTTP security scheme on an AgentCard when a token
-* is configured. Mutates in place; a no-op when `token` is falsy. Shared by
-* {@link A2AServer.buildCard} and {@link A2AServer.setAuthToken}.
+* Advertise the `bearerAuth` HTTP security scheme on an AgentCard. Inbound
+* JSON-RPC is always fail-closed, so the requirement is advertised regardless
+* of which credentials are configured; GET card discovery stays public.
 */
-function applyAuthScheme(card, token) {
-	if (!token) return;
+function applyAuthScheme(card) {
 	card.securitySchemes = { bearerAuth: {
 		type: "http",
 		scheme: "bearer",

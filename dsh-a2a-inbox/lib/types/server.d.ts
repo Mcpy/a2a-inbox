@@ -40,11 +40,14 @@ export interface ServerOptions {
     };
     skills?: ServerSkill[];
     /**
-     * Optional shared bearer token. When set, the AgentCard declares an
-     * `http`/`bearer` security scheme and every inbound JSON-RPC request must
-     * carry `Authorization: Bearer <token>` or it is rejected with 401. When
-     * unset, no scheme is advertised and requests are not token-gated (but the
-     * default executor still refuses to act unless one is injected).
+     * Optional shared bearer token that admits anonymous callers (identity `''`).
+     *
+     * Inbound JSON-RPC is fail-closed: every request must present a configured
+     * Bearer — a per-peer token from {@link peerTokens} or, when explicitly set
+     * here, this shared token. When this is unset (or cleared), only per-peer
+     * tokens are accepted; with no configured credentials at all every RPC is
+     * rejected with 401 (there is no open mode). The GET AgentCard stays public
+     * discovery data and always advertises the `http`/`bearer` scheme.
      */
     authToken?: string;
     /**
@@ -242,14 +245,15 @@ export declare class A2AServer {
     /** Rebuild the advertised interface URL(s) from the current baseUrl + path. */
     private rebuildInterfaceUrls;
     /**
-     * Set or clear the shared bearer token that gates the inbound endpoint at
-     * runtime. Rebuilds the AgentCard so the `bearerAuth` security scheme is
-     * advertised (token set) or withdrawn (token cleared); `authorized()` reads
-     * `options.authToken` on each request, so the gate flips immediately. Pass
-     * `undefined` or an empty string to disable token gating.
+     * Set or clear the shared bearer token (anonymous entry) at runtime.
+     * `authorized()` reads `options.authToken` on each request, so the shared
+     * entry opens/closes immediately. Clearing this does NOT open the endpoint:
+     * requests must still present a configured per-peer token, and with none
+     * configured every RPC stays 401. The AgentCard keeps advertising
+     * `bearerAuth` because inbound RPC is always bearer-gated.
      */
     setAuthToken(token?: string): void;
-    /** Whether the inbound endpoint is currently token-gated. */
+    /** Whether the shared anonymous-entry token is configured. */
     get authConfigured(): boolean;
     /**
      * Update the advertised identity (name/description/version/baseUrl/
@@ -267,7 +271,7 @@ export declare class A2AServer {
     };
     private buildCard;
     /**
-     * True when the request carries the configured bearer token. Public wrapper
+     * True when the request carries a configured bearer (per-peer or shared). Public wrapper
      * for transports that must decide response headers/status BEFORE streaming
      * frames — see index.ts's SSE branch, which must send `content-type:
      * text/event-stream` + CORS headers before the first `res.write()`, and
@@ -276,7 +280,12 @@ export declare class A2AServer {
     checkAuth(req: {
         headers?: Record<string, string>;
     }): boolean;
-    /** True when the request carries a configured bearer token. */
+    /**
+     * Fail-closed inbound gate: a request is admitted only when it presents a
+     * configured Bearer — a per-peer token from `peerTokens` or, when explicitly
+     * configured, the shared `authToken`. No credentials configured → every RPC
+     * is rejected (no open mode).
+     */
     private authorized;
     /**
      * Resolve the caller's identity from its bearer.

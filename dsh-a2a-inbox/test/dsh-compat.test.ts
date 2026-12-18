@@ -88,6 +88,7 @@ test('real DSH WebServer serves the built-in A2A routes and removes them on unlo
     pluginCtx = makeFakeCtx({ webServer: web });
     apply(pluginCtx as never, {
       mode: 'server',
+      authToken: 'compat-token',
       execute: async () => ({ messageId: 'reply', role: 'ROLE_AGENT', parts: [{ text: 'real host reply' }] }),
     });
     const origin = webServerBaseUrl(web);
@@ -108,7 +109,8 @@ test('real DSH WebServer serves the built-in A2A routes and removes them on unlo
     assert.equal(await dashboardStatus('https://untrusted.example'), 403);
     assert.equal(await dashboardStatus('', 'untrusted@localhost'), 403);
     const rpc = await fetch(`${origin}/a2a`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer compat-token' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'SendMessage', params: {
         message: { messageId: 'request', role: 'ROLE_USER', parts: [{ text: 'hello' }] },
       } }),

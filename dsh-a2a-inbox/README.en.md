@@ -46,7 +46,7 @@ Then **Settings → A2A 连接**.
 | **This host** | Name, description, skills, endpoint, AgentCard, online/offline. Version follows the package; the path is fixed — neither is an input |
 | **Peers** | One row per relationship: address + outgoing credential + incoming credential + timeout |
 | **Add peer** | Address → card preview → local name → credentials → save |
-| **Anonymous entry** | A ticket for peers we do not recognise: no identity, no bodies |
+| **Anonymous entry** | A ticket for peers we do not recognise (only when a shared token is explicitly configured): no identity, no bodies |
 | **Inbound activity** | Who is calling us: source, address, task count, last seen |
 
 Inbound and outbound are two columns of one row, not two tabs. The protocol has both directions;
@@ -63,6 +63,16 @@ the configuration is written once. The old layout (two tabs, one shared token) i
 
 Resolution: `outgoingToken ?? token` and `incomingToken ?? token`. Two peers sharing one inbound
 secret makes "who sent this" undecidable, and is rejected on save.
+
+## Inbound authentication (fail-closed)
+
+Inbound JSON-RPC has **no open mode**: every request must present a configured Bearer — a peer's
+`incomingToken` or an explicitly configured shared `authToken` (anonymous entry; authenticates,
+never names a peer). With no inbound credentials configured, or with a missing/empty/unknown
+Bearer, every request is rejected with `401` + `WWW-Authenticate: Bearer` + JSON-RPC `-32041`.
+Clearing the shared token only closes the anonymous entry; it does not open the endpoint, and
+per-peer-only deployments still reject missing/unknown tokens. The GET AgentCard stays public
+discovery data and always advertises `bearerAuth`.
 
 ## Operations
 

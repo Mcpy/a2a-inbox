@@ -918,7 +918,7 @@ export function compatPanel(p: {
         createElement('input', {
           className: 'a2a-input a2a-grow',
           type: 'password',
-          placeholder: configured ? '输入新值以替换' : '设置一枚共享 token（可留空＝不设门槛）',
+          placeholder: configured ? '输入新值以替换' : '设置一枚共享 token（可选；用于未登记客户端）',
           value: p.authInput,
           onChange: (e: { target: { value: string } }) => p.setAuthInput(e.target.value),
         }),
@@ -928,7 +928,9 @@ export function compatPanel(p: {
       createElement(
         'div',
         { className: 'a2a-hint' },
-        configured ? '当前已启用。明文存在 a2a.json。' : '当前未启用：任何能连到端点的人都能进来（仍是匿名）。',
+        configured
+          ? '当前已启用共享 token（匿名入口）。明文存在 a2a.json。'
+          : '共享 token 未启用。入站仍要求 per-peer Bearer；未配置任何入站凭据时请求一律 401。',
       ),
     ),
   );

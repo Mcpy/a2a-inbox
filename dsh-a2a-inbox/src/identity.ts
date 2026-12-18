@@ -2,9 +2,11 @@
  * Inbound peer attribution.
  *
  * Identity comes from the credential, never from the message body: a per-peer
- * bearer token says exactly who is calling. The remaining paths exist only for
- * hosts that run without per-peer tokens (open mode, or a single shared
- * secret) and are deliberately conservative — see the spoof note below.
+ * bearer token says exactly who is calling. The remaining paths are defensive
+ * attribution for callers that supply no credential context; the HTTP entry
+ * is fail-closed (it requires a configured Bearer), so they are not reachable
+ * without an explicit server-side test hook. They stay conservative — see the
+ * spoof note below.
  */
 
 /** Who a request turned out to be, plus any address binding worth learning. */
@@ -51,9 +53,10 @@ export function attributePeer(input: PeerAttributionInput): PeerAttribution {
   const known = byAddress.get(address);
   if (known !== undefined) return { peer: known };
   if (claimed !== undefined && roster.has(claimed)) {
-    // Open mode only: a name we already know is proof enough to bind this
-    // address to that peer, so later messages from it need no name at all.
-    // A peer behind NAT or a proxy never matches its card host.
+    // Defensive fallback only (the HTTP entry requires a configured Bearer):
+    // a name we already know is enough to bind this address to that peer, so
+    // later messages from it need no name at all. A peer behind NAT or a proxy
+    // never matches its card host.
     return { peer: claimed, ...(address !== '' ? { bind: { address, name: claimed } } : {}) };
   }
   return { peer: claimed ?? 'peer' };

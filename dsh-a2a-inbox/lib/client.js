@@ -809,7 +809,7 @@ window.__ModuleLoader__.load({
 			}, (0, react.createElement)("summary", null, "兼容入口（匿名）"), (0, react.createElement)("div", { className: "a2a-details-body" }, (0, react.createElement)("div", { className: "a2a-hint" }, "这是给「我们没登记过的客户端」用的共享门票：拿它进来只能记成匿名 peer——能进盒，没有地址，回不了。它不认身份，别拿它当对端凭据。"), (0, react.createElement)("div", { className: "a2a-url-row" }, (0, react.createElement)("input", {
 				className: "a2a-input a2a-grow",
 				type: "password",
-				placeholder: configured ? "输入新值以替换" : "设置一枚共享 token（可留空＝不设门槛）",
+				placeholder: configured ? "输入新值以替换" : "设置一枚共享 token（可选；用于未登记客户端）",
 				value: p.authInput,
 				onChange: (e) => p.setAuthInput(e.target.value)
 			}), actionBtn("保存", true, () => {
@@ -818,7 +818,7 @@ window.__ModuleLoader__.load({
 			}, p.busy === "set-server-auth:" || !p.authInput.trim()), configured ? actionBtn("清除", false, () => {
 				p.act("set-server-auth", { authToken: "" });
 				p.setAuthInput("");
-			}, p.busy === "set-server-auth:") : null), (0, react.createElement)("div", { className: "a2a-hint" }, configured ? "当前已启用。明文存在 a2a.json。" : "当前未启用：任何能连到端点的人都能进来（仍是匿名）。")));
+			}, p.busy === "set-server-auth:") : null), (0, react.createElement)("div", { className: "a2a-hint" }, configured ? "当前已启用共享 token（匿名入口）。明文存在 a2a.json。" : "共享 token 未启用。入站仍要求 per-peer Bearer；未配置任何入站凭据时请求一律 401。")));
 		}
 		function inboundPanel(p) {
 			return (0, react.createElement)("details", {

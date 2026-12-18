@@ -50,7 +50,12 @@ export interface A2APluginConfig {
      * Set `'ask'` when somebody is watching the UI.
      */
     approvalPolicy?: 'never' | 'ask';
-    /** Optional shared bearer token protecting the inbound /a2a endpoint. */
+    /**
+     * Optional shared bearer token admitting anonymous callers. Inbound JSON-RPC
+     * is fail-closed: every request needs a configured bearer (per-peer or this
+     * shared token); no token/invalid token -> 401. Unset means only per-peer
+     * tokens are accepted, never an open endpoint.
+     */
     authToken?: string;
     /**
      * Browser origins allowed to call the inbound A2A routes cross-origin (CORS).
@@ -58,9 +63,10 @@ export interface A2APluginConfig {
      * `['http://localhost:8080', 'https://app.example.com']`.
      *
      * DEFAULT IS EMPTY = NO CORS: a browser page from another origin cannot call
-     * the endpoint, which is the safe default — with server mode's optional (and
-     * off-by-default) `authToken`, a wildcard would let any site the user visits
-     * drive their local agent. Each request's `Origin` is matched against this
+     * the endpoint, which is the safe default — even with fail-closed Bearer
+     * auth, a wildcard would let any site the user visits drive their local
+     * agent if a credential leaks or is intentionally shared. Each request's
+     * `Origin` is matched against this
      * list; a hit echoes that exact origin back (with `Vary: Origin`), a miss
      * sends no CORS headers. The literal `['*']` opts into a wildcard (logged as
      * a warning) for fully-trusted local setups. Credentials are never allowed

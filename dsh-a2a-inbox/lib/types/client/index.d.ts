@@ -116,7 +116,7 @@ export interface ServeStatus {
     customExecutor?: boolean;
     /** How inbound tasks are executed. */
     executor?: 'custom' | 'dsh-agent' | 'none';
-    /** Whether the inbound endpoint is token-gated (never the token value). */
+    /** Whether the shared anonymous-entry token is configured (never the token value). */
     authConfigured?: boolean;
     /** Browser origins allowed to call inbound cross-origin (CORS allowlist); empty = no CORS. */
     corsOrigins?: string[];
