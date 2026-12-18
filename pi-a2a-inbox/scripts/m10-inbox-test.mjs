@@ -491,15 +491,15 @@ await mb.watchdogTick();
 check("54b 拒收看门狗升级重试", calls.wake.length >= 1);
 wakeOk = true;
 
-// 54c hostQueued 卡死（宿主永不 drain，队列真丢）→ STALLED 告警兜底覆盖（DSH 残留风险确认：告警是这条路唯一兜底不能漏）
+// 54c hostQueued 卡死（宿主永不 drain，队列真丢）→ STALLED 告警观测 + 逃生门强制放弃升级（m20，2026-12-19：告警只观测不自愈，挂超 STEER_ESCAPE_MS 必须升级，否则守卫成饿死积压帮凶）
 const s60 = "s60"; sessions.add(s60); busy.add(s60);
 calls.log.length = 0; calls.wake.length = 0;
 await recv(s60, F({ messageId: "r51c" }), "dsh"); // busy → steer hostQueued=true
 const fq60 = mb.reminderState(s60).firstQueuedAt;
-now = fq60 + STALL_WINDOWS * WATCHDOG_MS + 1; // 超 STALLED 阈值
+now = fq60 + STALL_WINDOWS * WATCHDOG_MS + 1; // 超 STALLED 阈值（也远超 STEER_ESCAPE_MS）
 await mb.watchdogTick();
 check("54c hostQueued 卡死 STALLED 告警兜底", calls.log.some(l => l.includes("STALLED") && l.includes("session=s60")) && mb.reminderState(s60).stallReported === true);
-check("54c hostQueued 卡死仍不升级 followUp", !calls.wake.some(c => c.s === s60));
+check("54c 卡死超逃生门 → ESCAPED 告警 + 升级 followUp（不再饿死）", calls.log.some(l => l.includes("hostQueued ESCAPED") && l.includes("session=s60")) && calls.wake.some(c => c.s === s60));
 busy.delete(s60);
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -23,6 +23,7 @@ export const MAX_ATTEMPTS = 3;
 export const WATCHDOG_MS = Number(process.env.A2A_WATCHDOG_MS) > 0 ? Number(process.env.A2A_WATCHDOG_MS) : 60_000;
 export const WAKE_COOLDOWN_MS = Number(process.env.A2A_WAKE_COOLDOWN_MS) > 0 ? Number(process.env.A2A_WAKE_COOLDOWN_MS) : 30_000; // 兜底/看门狗唤醒冷却：防重试/快速轮次期间 follow-up 唤醒堆积（空盒也排队）
 export const STALL_WINDOWS = Number(process.env.A2A_STALL_WINDOWS) > 0 ? Number(process.env.A2A_STALL_WINDOWS) : 10; // 挂起超 N 个看门狗窗口喊一次 STALLED（qwenpaw c3d4e5a，状态迁移不刷屏）
+export const STEER_ESCAPE_MS = 120_000; // hostQueued 守卫逃生门（借鉴 qwenpaw STEER_ESCAPE_S=120s，2026-12-19 联调互鉴）：accepted 挂超此时长强制放弃守卫。固定常量不走 env（与 qwenpaw 侧对齐）；> WATCHDOG_MS(60s) 给正常 drain 留足余量
 export const PARK_MS = Number(process.env.A2A_PARK_MS) > 0 ? Number(process.env.A2A_PARK_MS) : 24 * 3600_000; // pending 超此时长没人取→suspended(expired 可逆)（DSH 两级淘汰）
 export const PURGE_MS = Number(process.env.A2A_PURGE_MS) > 0 ? Number(process.env.A2A_PURGE_MS) : 72 * 3600_000; // suspended 超此时长→删 purged（不可逆，计数+日志）
 export const TRIM_MS = Number(process.env.A2A_TRIM_MS) > 0 ? Number(process.env.A2A_TRIM_MS) : 24 * 3600_000; // done 超此时长→裁 trimmed（pi 去重走独立 dedup 账本不读盒子行，故 done 可激进；DSH 读盒子行故下限=去重窗口）
@@ -85,7 +86,7 @@ interface Counters {
   since: number; recv: number; dup: number; returned: number; wakeQueued: number; wakeFail: number;
   susp: Record<string, number>; lastInbound: number; lastClaim: number; lastWakeOk: number;
   rejects: { noToken: number; unknownToken: number; ambiguousToken: number };
-  selfProbes: number; purged: number; trimmed: number; reclaimedOrphan: number;
+  selfProbes: number; purged: number; trimmed: number; reclaimedOrphan: number; hostEscapes: number;
 }
 interface Persisted { messages: BoxMessage[]; dedup: Record<string, DedupEntry>; nudges: Record<string, NudgeState>; counters?: Counters; participation?: Record<string, Record<string, { topic: string; at: number }>>; orphanSince?: Record<string, number> }
 interface NudgeState {
@@ -99,6 +100,7 @@ interface NudgeState {
   lastActivity: number;
   lastWakeAt: number;       // 上次唤醒时刻（冷却去重，防 follow-up 堆积）
   hostQueued: boolean;      // 宿主已可靠接受入队（steer/followUp accepted）→ 等 drain，看门狗不升级防重复提醒（r51）
+  escapedAt?: number;       // 逃生门已触发时刻（qwenpaw #24 review）：通道被判可疑，lastActivity 老化豁免直到真送达/批重置
 }
 
 export class Inbox {
@@ -110,7 +112,7 @@ export class Inbox {
   // 孤儿回收（DSH PR#9）：会话首次确认缺席的时刻；会话回来即清。与空盒回收（reclaimed）分开计数——一个是读不到的空壳，一个是主人没了的房子
   private orphanSince: Record<string, number> = {};
   private lastOrphanScan = 0;
-  private counters: Counters = { since: 0, recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0, reclaimedOrphan: 0 };
+  private counters: Counters = { since: 0, recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0, reclaimedOrphan: 0, hostEscapes: 0 };
   private rejectDirty = false;
   private chains = new Map<string, Promise<unknown>>();
   private loaded = false;
@@ -135,10 +137,11 @@ export class Inbox {
       this.participation = raw.participation ?? {};
       this.orphanSince = raw.orphanSince ?? {};
       for (const m of this.messages) if (m.topic) this.noteTraffic(m.peer, this.boxOwner(m), m.topic, m.receivedAt); // 老数据自动迁移
-      this.counters = raw.counters ?? { since: this.deps.now(), recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0, reclaimedOrphan: 0 };
+      this.counters = raw.counters ?? { since: this.deps.now(), recv: 0, dup: 0, returned: 0, wakeQueued: 0, wakeFail: 0, susp: {}, lastInbound: 0, lastClaim: 0, lastWakeOk: 0, rejects: { noToken: 0, unknownToken: 0, ambiguousToken: 0 }, selfProbes: 0, purged: 0, trimmed: 0, reclaimedOrphan: 0, hostEscapes: 0 };
       if (this.counters.purged === undefined) this.counters.purged = 0; // 旧账本补字段
       if (this.counters.trimmed === undefined) this.counters.trimmed = 0;
       if (this.counters.reclaimedOrphan === undefined) this.counters.reclaimedOrphan = 0; // 旧账本补字段
+      if (this.counters.hostEscapes === undefined) this.counters.hostEscapes = 0; // 旧账本补字段
       if (!this.counters.since) this.counters.since = this.deps.now();
       if (!this.counters.rejects) this.counters.rejects = { noToken: 0, unknownToken: 0, ambiguousToken: 0 };
       if (typeof this.counters.selfProbes !== "number") this.counters.selfProbes = 0;
@@ -158,7 +161,7 @@ export class Inbox {
       for (const sid of Object.keys(this.nudges)) {
         const ns = this.nudges[sid];
         if ((ns.delivered || ns.queued) && this.pendingOf(sid).length > 0) {
-          ns.delivered = false; ns.queued = false; ns.stallReported = false; ns.hostQueued = false; changed = true;
+          ns.delivered = false; ns.queued = false; ns.stallReported = false; ns.hostQueued = false; ns.escapedAt = undefined; changed = true;
         }
       }
       if (changed) this.save();
@@ -196,7 +199,7 @@ export class Inbox {
     return this.messages.filter(m => m.direction === "in" && m.state === "consuming" && this.boxOwner(m) === sessionId);
   }
   private markQueued(ns: NudgeState, now: number) { ns.queued = true; if (!ns.firstQueuedAt) ns.firstQueuedAt = now; } // 首次挂起时刻只记一次
-  private resetBatch(ns: NudgeState) { ns.queued = false; ns.delivered = false; ns.batchCount = 0; ns.firstQueuedAt = 0; ns.stallReported = false; ns.hostQueued = false; }
+  private resetBatch(ns: NudgeState) { ns.queued = false; ns.delivered = false; ns.batchCount = 0; ns.firstQueuedAt = 0; ns.stallReported = false; ns.hostQueued = false; ns.escapedAt = undefined; }
   // 盒子按"我方会话"隔离：入站消息的盒子归属 = 投递目标会话（contextId），存于 boxSession
   private boxOwner(m: BoxMessage): string { return (m as any).boxSession ?? m.fromSessionId; }
 
@@ -288,7 +291,7 @@ export class Inbox {
   markDelivered(sessionId: string) {
     this.load();
     const ns = this.nudge(sessionId);
-    if (ns.queued) { ns.queued = false; ns.delivered = true; ns.batchCount++; ns.firstQueuedAt = 0; ns.stallReported = false; ns.hostQueued = false; this.save(); } // 预算只计真送达（qwenpaw 6a5335b ①：催过一次=delivered 非调用 wake）；送达清挂起观测重新武装
+    if (ns.queued) { ns.queued = false; ns.delivered = true; ns.batchCount++; ns.firstQueuedAt = 0; ns.stallReported = false; ns.hostQueued = false; ns.escapedAt = undefined; this.save(); } // 预算只计真送达（qwenpaw 6a5335b ①：催过一次=delivered 非调用 wake）；送达清挂起观测重新武装（drain 发生=通道恢复，逃生豁免同步解除）
   }
 
   // ---------- 轮末收口（§4.5 + §5 兜底，进串行链） ----------
@@ -350,16 +353,32 @@ export class Inbox {
         const peers = [...new Set(pending.map(m => m.peer))].join(",") || "-";
         const rj = c.rejects; const rjTotal = rj.noToken + rj.unknownToken + rj.ambiguousToken;
         // 告警行五组模板（DSH/qwenpaw）：谁/哪/多少/何时/为什么
-        this.deps.log(`[a2a] reminder STALLED peers=${peers} session=${sessionId} pending=${pending.length} | firstQueued=${new Date(ns.firstQueuedAt).toISOString()} lastAttempt=${new Date(ns.injectedAt).toISOString()} lastInbound=${c.lastInbound ? new Date(c.lastInbound).toISOString() : "-"} lastWakeOk=${c.lastWakeOk ? new Date(c.lastWakeOk).toISOString() : "-"} | recv=${c.recv} wakeQueued=${c.wakeQueued} wakeFail=${c.wakeFail} rejects=${rjTotal}(no-token ${rj.noToken}/unknown ${rj.unknownToken}/ambiguous ${rj.ambiguousToken}) | queued ${Math.round((now - ns.firstQueuedAt) / 1000)}s never delivered: host may be deaf or rejecting, check reachability`);
+        this.deps.log(`[a2a] reminder STALLED peers=${peers} session=${sessionId} pending=${pending.length} | firstQueued=${new Date(ns.firstQueuedAt).toISOString()} lastAttempt=${new Date(ns.injectedAt).toISOString()} lastInbound=${c.lastInbound ? new Date(c.lastInbound).toISOString() : "-"} lastWakeOk=${c.lastWakeOk ? new Date(c.lastWakeOk).toISOString() : "-"} | recv=${c.recv} wakeQueued=${c.wakeQueued} wakeFail=${c.wakeFail} escapes=${c.hostEscapes} rejects=${rjTotal}(no-token ${rj.noToken}/unknown ${rj.unknownToken}/ambiguous ${rj.ambiguousToken}) | queued ${Math.round((now - ns.firstQueuedAt) / 1000)}s never delivered: host may be deaf or rejecting, check reachability`);
         this.save();
       }
       if (ns.batchCount >= MAX_ATTEMPTS) continue;
       if (now - Math.max(ns.lastWakeAt, ns.injectedAt) < WAKE_COOLDOWN_MS) continue; // 冷却防堆积（含 light 提醒的 injectedAt）
       if (ns.queued && !ns.delivered) {
         // queued 提醒未投递：老化后升级（判忙误判场景，不查 isBusy）
-        if (ns.hostQueued) continue; // r51：宿主已可靠入队（steer/followUp accepted）→ 等当前轮工具边界 drain，不升级防重复提醒（长工具 >60s 时看门狗误判丢失会补一条 followUp，与 steer 叠成两条）；真卡死由 STALLED 告警观测
+        // r51：宿主已可靠入队（steer/followUp accepted）→ 等当前轮工具边界 drain，不升级防重复提醒（长工具 >60s 时看门狗误判丢失会补一条 followUp，与 steer 叠成两条）
+        if (ns.hostQueued) {
+          const age = now - ns.injectedAt;
+          if (age <= STEER_ESCAPE_MS) continue;
+          // 逃生门（借鉴 qwenpaw STEER_ESCAPE_S，2026-12-19 联调互鉴）：accepted 挂超 120s
+          // 说明宿主侧异常（turn 卡死/drain 点永不到达/settle 丢失），守卫已从防重复
+          // 变成永久饿死积压的帮凶（STALLED 告警只观测不自愈）。强制放弃守卫，落入
+          // 下方老化判定后本 tick 即可升级。权衡：若宿主迟到 drain 掉这条提醒，最多
+          // 多一条重复提醒——比饿死积压好（与 qwenpaw 逃生门同款取舍）。
+          ns.hostQueued = false; ns.escapedAt = now; this.counters.hostEscapes++;
+          this.deps.log(`[a2a] hostQueued ESCAPED session=${sessionId} pending=${pending.length} age=${Math.round(age / 1000)}s | accepted reminder never drained in >${Math.round(STEER_ESCAPE_MS / 1000)}s (host may be stuck: turn dead or drain point unreachable), abandoning guard and escalating; late host drain costs at most one duplicate reminder`);
+          this.save();
+        }
         if (now - ns.injectedAt < WATCHDOG_MS) continue;
-        if (now - ns.lastActivity < WATCHDOG_MS) continue; // 期间有活动则不升级
+        // 逃生豁免（qwenpaw #24 review 窄异常带修复）：已逃生的 nudge 不受 lastActivity 老化拦截——
+        // accept 正常但 drain 永不到达的窄异常带里，入站流（间隔 <60s）会不断刷新 lastActivity，
+        // "链路活着"推断失效（入站的活只证明 accept 接口活着，不证明推理在推进），
+        // 升级会被无限拖延；逃生=通道已判可疑，升级不再被入站流拖延，直到真送达/批重置解除。
+        if (ns.escapedAt === undefined && now - ns.lastActivity < WATCHDOG_MS) continue; // 期间有活动则不升级
       } else {
         // 积压但无 queued 提醒（restart 后 idle 积压 / 轻提醒已 delivered 但未消费）：仅空闲时兜底唤醒
         if (this.deps.isBusy(sessionId)) continue;
