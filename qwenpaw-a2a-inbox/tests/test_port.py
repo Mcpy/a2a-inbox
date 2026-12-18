@@ -103,6 +103,9 @@ class FakeSteerControl:
     async def accept(self, client_message_id: str, content: list) -> dict:
         if self.fail_accept:
             raise ValueError("unsupported_content")
+        # 模拟宿主 accept 内部 persist 的 yield 点：并发调用的竞态窗口
+        # 就在这里——没有串行锁时两个任务都能走到这里，叠出两条 accepted。
+        await asyncio.sleep(0)
         self.accepted.append((client_message_id, content))
         return {
             "client_message_id": client_message_id,
@@ -509,6 +512,92 @@ class SteerPathTest(unittest.IsolatedAsyncioTestCase):
         await sup._pump_wake_queue()
         self.assertEqual(sup._steer_retry_after["sess-1"], first)
         self.assertEqual(len(self.port.wake_queue), 1)  # 仍排队
+
+    async def test_concurrent_steer_serialized(self):
+        """并发 steer 只允许一条 accept（pi 评审第 3 点：串行化出口）。
+
+        receive（sidecar 任务）与 pump/watchdog（tick）属不同任务，可能
+        并发进 steer——accept 的 await 间隙足以让两个调用都落成 accepted
+        （不同 client_message_id，宿主不去重同文不同 id），叠成两条重复
+        提醒。per-session 锁内"先查在途再 accept"把窗口关死。
+        """
+        results = await asyncio.gather(
+            self.port.steer("sess-1", "提醒1"),
+            self.port.steer("sess-1", "提醒2"),
+        )
+        self.assertEqual(len(self.control.accepted), 1)   # 只插进一条
+        self.assertEqual(results.count("steered"), 1)
+        self.assertEqual(results.count("refused"), 1)     # 后来者在途检查被拦
+        self.assertEqual(self.port.inflight_steers("sess-1"), 1)
+
+    async def test_pump_watchdog_race_single_accept(self):
+        """pi 点名的竞态用例：pump 与 watchdog 同时触发，单条入轮。
+
+        场景：会话 running、盒子有 pending、wake_queue 有排队、reminder
+        已超 watchdog 窗口——pump 与 watchdog 并发跑。watchdog 在 pump 的
+        accept yield 间隙读 inflight=0 会过守卫调 wake()，wake 撞忙后
+        内部也试 steer：串行锁 + 在途检查必须把它拦成 refused。
+        """
+        from datetime import datetime, timezone
+        box = self._put_box(state="queued")
+        from qwenpaw_a2a_inbox.inbox import MailMessage
+        box.messages.append(MailMessage(
+            message_id="m-1", peer="pi", from_session_id="sess-r",
+            topic="t", body="b", must_reply=False, state="pending",
+            seq=0, received_at="2026-12-01T00:00:00+00:00",
+        ))
+        self.inbox._boxes["sess-1"] = box
+
+        async def running(session_id):
+            return "running"
+        self.port.status = running  # type: ignore[assignment]
+        # 会话必须真的撞忙：默认 FakeTracker 永远能起轮（is_new_run=True），
+        # watchdog 的 wake 会真起一轮返回 delivered——那就不是竞态场景了。
+        self.ws.task_tracker = FakeTrackerBusy()
+        sup = Supervisor(self.ws, self.inbox, self.port)
+        self.port.wake_queue.push("sess-1", "提醒")
+        later = datetime(2026, 12, 19, 2, 0, 0, tzinfo=timezone.utc)
+
+        await asyncio.gather(
+            sup._pump_wake_queue(),
+            self.inbox.watchdog(self.port, later),
+        )
+
+        # 不变量（与时序无关）：无论 watchdog 在 accept 的 yield 间隙进来
+        # （等锁 → 在途检查 refused → 降级排队），还是在 pump 完成后进来
+        # （inflight=1 守卫直接 continue）——**只能有一条 accepted 入轮**。
+        self.assertEqual(len(self.control.accepted), 1)
+        self.assertEqual(self.port.inflight_steers("sess-1"), 1)
+        # reminder 没被谎报成 delivered（ watchdog 的 wake 要么没发生要么
+        # 返回 queued）。
+        self.assertEqual(box.reminder.state, "queued")
+
+    async def test_poll_failed_logs_host_reason(self):
+        """failed 单列宿主 reason（pi 评审第 1 点）：竞态类型分开观测。
+
+        ``turn_finished`` = "turn 刚结束瞬间提交"（unavailable 判定与
+        真实 settle 之间的窗口）；``invocation_lost`` = 调用丢失。处置
+        相同，日志必须分得开。
+        """
+        self._put_box(state="queued")
+        await self.port.steer("sess-1", "提醒")
+        receipt = self.port.steer_inflight_snapshot()["sess-1"][0]
+        store = FakeSteerStore()
+        store.put("turn-1", {
+            "client_message_id": receipt["client_message_id"],
+            "status": "failed",
+            "reason": "turn_finished",
+        })
+        self.ws.transcript_store = store
+        sup = Supervisor(self.ws, self.inbox, self.port)
+
+        with self.assertLogs("qwenpaw.a2a_inbox.port", level="INFO") as logs:
+            await sup._poll_steers()
+
+        self.assertTrue(
+            any("reason=turn_finished" in line for line in logs.output),
+            logs.output,
+        )
 
 
 class FakeTrackerBusy(FakeTracker):

@@ -156,6 +156,13 @@ class QwenPawPort:
         #: user_id, accepted_at}, ...]}``。accepted ≠ applied——送达确认
         #: 由 Supervisor._poll_steers 轮询回执状态后标记。
         self._steer_inflight: dict[str, list[dict[str, Any]]] = {}
+        #: 每会话一把的 steer 串行锁（pi 联调评审要求"三处尝试点走同一个
+        #: 串行化出口"）：receive（sidecar 任务）与 pump/watchdog（tick）
+        #: 属不同任务，可能并发进 steer——accept 的 await 间隙足以让两个
+        #: 调用都落成 accepted（不同 client_message_id，宿主不去重同文
+        #: 不同 id），叠成两条重复提醒。锁内"先查在途再 accept"把窗口
+        #: 关死：后来者看到在途非空直接 refused（调用方降级，行为不劣化）。
+        self._steer_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def wake_queue(self) -> WakeQueue:
@@ -232,9 +239,26 @@ class QwenPawPort:
 
         Returns:
             ``steered``（宿主已可靠接受，回执在途）/ ``refused``（宿主
-            判定当前不可插话，如 ``blocking_interaction`` / ``no_active_turn``）。
+            判定当前不可插话，如 ``blocking_interaction`` / ``no_active_turn``，
+            或同一会话已有在途 steer——并发调用按 pi 评审要求串行化）。
         """
+        lock = self._steer_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            return await self._steer_locked(session_id, text)
+
+    async def _steer_locked(self, session_id: str, text: str) -> str:
         try:
+            # 并发防双插的第一道闸（pi 评审第 3 点）：拿到串行锁后发现
+            # 该会话已有在途 steer，说明另一个任务刚刚 accept 过同一批
+            # 积压的提醒——此刻再 accept 必然叠出两条重复提醒，直接
+            # 拒收让调用方降级（receive 把 reminder 标 queued——正确，
+            # 确实有一条在途；pump 走 5s 退避，等本轮询终态）。
+            if self._steer_inflight.get(session_id):
+                logger.debug(
+                    "a2a-inbox: steer skipped | session=%s | 已有在途 steer，"
+                    "并发调用串行化降级", session_id,
+                )
+                return "refused"
             chat_id = await self._chat_id_for(session_id)
             if chat_id is None:
                 return "refused"
@@ -347,21 +371,24 @@ class QwenPawPort:
         self,
         session_id: str,
         receipt: dict[str, Any],
-    ) -> str:
-        """查询一条在途回执的当前状态。
+    ) -> tuple[str, str]:
+        """查询一条在途回执的当前状态与失败原因。
 
         直连宿主 ``transcript_store.list_steers``（sqlite 事件日志里的
         ``steer.receipt``）。查询失败**保守返回 accepted**（当在途，
         等逃生门）——查不了就当还没终态，绝不能猜成 delivered。
 
         Returns:
-            ``accepted`` / ``applied`` / ``failed``；回执丢失也按
-            ``accepted`` 处理（宿主可能还没落盘，轮询会再来）。
+            ``(status, reason)``：status 为 ``accepted`` / ``applied`` /
+            ``failed``；reason 仅 failed 时有意义（宿主 ``fail_steers``
+            的落款：``turn_finished`` / ``cancelled`` / ``failed`` /
+            ``invocation_lost``）。回执丢失按 ``(accepted, "")`` 处理
+            （宿主可能还没落盘，轮询会再来）。
         """
         ws = await self._current_workspace()
         store = getattr(ws, "transcript_store", None)
         if store is None or not hasattr(store, "list_steers"):
-            return "accepted"
+            return "accepted", ""
         try:
             rows = await asyncio.to_thread(
                 store.list_steers,
@@ -375,12 +402,15 @@ class QwenPawPort:
                 session_id, receipt["client_message_id"],
                 exc_info=True,
             )
-            return "accepted"
+            return "accepted", ""
         wanted = receipt["client_message_id"]
         for row in rows or []:
             if row.get("client_message_id") == wanted:
-                return str(row.get("status") or "accepted")
-        return "accepted"
+                return (
+                    str(row.get("status") or "accepted"),
+                    str(row.get("reason") or ""),
+                )
+        return "accepted", ""
 
     # -- 内部 ---------------------------------------------------------------
 
@@ -456,8 +486,13 @@ class QwenPawPort:
 
         会话被删除后，缓存里的旧 chat_id 会让忙闲判定一直返回「idle」，
         于是兜底扫描不停催——必须让缓存失效，下一次查询才会发现会话没了。
+        steer 的串行锁与在途登记一并清理：会话没了，轮次与在途回执都是
+        死账（宿主侧会被 invocation_lost 兜底标 failed），留着只会让
+        watchdog 守卫误拦。
         """
         self._chat_ids.pop(session_id, None)
+        self._steer_locks.pop(session_id, None)
+        self._steer_inflight.pop(session_id, None)
 
     async def _resolve_chat(self, session_id: str) -> Any:
         """找到或新建目标会话对应的 chat。"""
@@ -974,7 +1009,8 @@ class Supervisor:
             for receipt in receipts:
                 cmid = receipt["client_message_id"]
                 age = now - receipt["accepted_at"]
-                status = await self._port.steer_receipt_status(session_id, receipt)
+                status, reason = await self._port.steer_receipt_status(
+                    session_id, receipt)
                 if status == "applied":
                     self._port.steer_inflight_remove(session_id, cmid)
                     self._inbox.mark_steer_delivered(session_id)
@@ -986,10 +1022,15 @@ class Supervisor:
                 elif status == "failed":
                     self._port.steer_inflight_remove(session_id, cmid)
                     self._steer_retry_after.pop(session_id, None)
+                    # pi 联调评审第 1 点：failed 单列宿主 reason——
+                    # ``turn_finished``/``cancelled``/``failed`` 是
+                    # "turn 刚结束瞬间提交"的竞态特征（unavailable 判定
+                    # 与真实 settle 之间的窗口），``invocation_lost`` 是
+                    # 调用丢失。处置相同（降级排队），观测必须分得开。
                     logger.info(
                         "[a2a] steer failed -> fallback | session=%s cmid=%s "
-                        "| 宿主未 apply（轮末结算/调用丢失），降级排队重试",
-                        session_id, cmid,
+                        "reason=%s | 宿主未 apply，降级排队重试",
+                        session_id, cmid, reason or "-",
                     )
                 elif age > STEER_ESCAPE_S:
                     self._port.steer_inflight_remove(session_id, cmid)
