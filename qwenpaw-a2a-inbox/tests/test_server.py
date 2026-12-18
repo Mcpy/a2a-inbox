@@ -321,6 +321,22 @@ class TestAuth(SidecarTestBase):
         )
         self.assertEqual(response.status_code, 401)
 
+    def test_401_hint_states_the_real_accepted_set(self) -> None:
+        """401 的 data.hint 必须说**真实**放行集合，且不得再提 workspaceSecret。
+
+        回归锁（2026-12-18 三方 fail-closed 自查）：旧文案写
+        「workspaceSecret ∪ {各 peer inboundToken/bearer}」，但我方从来没有
+        共享 token，对端照着试只会白吃 401。
+        """
+        response = self._rpc(
+            "SendMessage", {"message": self._message()}, token="wrong"
+        )
+        self.assertEqual(response.status_code, 401)
+        hint = response.json()["error"]["data"]["hint"]
+        self.assertNotIn("workspaceSecret", hint)
+        self.assertIn("inboundToken", hint)
+        self.assertIn("没有共享 token", hint)
+
     def test_known_bearer_is_accepted(self) -> None:
         """认识的 Bearer -> 放行。"""
         response = self._rpc("SendMessage", {"message": self._message()})

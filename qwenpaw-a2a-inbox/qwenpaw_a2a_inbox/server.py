@@ -659,7 +659,8 @@ def create_sidecar_app(registry: SidecarRegistry) -> Any:
                     # token —— 对方按提示自查就能改对，不用再来回问。
                     "data": {
                         "hint": (
-                            "入站放行 = workspaceSecret ∪ {各 peer inboundToken/bearer}；"
+                            "入站放行 = 各 peer 的 inboundToken/bearerToken"
+                            "（我方没有共享 token，也没有开放模式）；"
                             "出站须用对端会把我认成我的那把 token。"
                         ),
                     },

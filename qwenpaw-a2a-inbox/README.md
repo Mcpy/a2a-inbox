@@ -204,6 +204,26 @@ agent 级配置（每个 agent 一份，键同名）：
   与会话消失后的孤儿回收（`reclaimed` / `reclaimedOrphan`，见协议 §9.5.2）。
 * 身份**只**由 per-peer Bearer 确立；自报名字与来源地址只作显示兜底。
 
+## 入站鉴权（fail-closed）
+
+入站 JSON-RPC **没有开放模式**：任何一笔调用都必须携带**非空且有效**的 Bearer。
+
+* **放行集合** = 各 peer 条目的 `inboundToken` / `bearerToken`（外加仅迁移期兜底的
+  旧 `peerTokens` 表）。**没有共享 token**，也没有「未配置就放行」的分支。
+* **没配任何入站凭据 / 缺 Bearer / Bearer 不认识** → 一律 **HTTP 401 +
+  `WWW-Authenticate: Bearer` + JSON-RPC `-32041`**（附 `data.hint`，写清真实放行
+  集合与出站该用哪把 token）。启动自检会断言这个形状。
+* **同一把凭据登记给多个 peer** → 401（`ambiguous-token`）并**点名**是哪几个，
+  绝不猜——猜错会把消息记到别的 peer 名下，去重键与回复目标一起错位。
+* **身份只由 per-peer token 反查**：自报名字（`senderName`）与来源地址只作显示
+  兜底，永不参与回复路由。
+* 401 另记**服务级**未授权计数（`no-token` / `unknown-token` / `ambiguous-token`
+  分开），且**不进 peer 账本**——没认出身份的人不算来过。
+* **AgentCard 可公开发现**（`/.well-known/agent-card.json`，只读、不含密钥或会话
+  信息），并在卡片里声明 bearer 要求：`securitySchemes.peer` = `Bearer`
+  （“Per-peer inbound token; the bearer decides who the sender is.”）+
+  `securityRequirements: [{"peer": []}]`。
+
 ## 已知限制
 
 * **没有 inject**：QwenPaw 无法向运行中的会话注入上下文。目标会话在推理时，
