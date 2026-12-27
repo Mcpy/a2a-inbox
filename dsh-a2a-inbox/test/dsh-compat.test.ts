@@ -27,7 +27,7 @@ test('every supported prerelease satisfies npm peers and the DSH includePrerelea
   // Host route admission arrived in the 0.2.3 line; tests and peer ranges
   // start at alpha.3, where the tool/slot APIs this suite uses are present too.
   // Hosts before that are excluded because they ignore route.auth.
-  for (const version of ['0.1.7-rc.1', '0.2.2-rc.5', '0.2.3-alpha.2', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
+  for (const version of ['0.1.7-rc.1', '0.2.2-rc.5', '0.2.3-alpha.2', '0.5.0-rc.1', '0.5.0', '1.0.0']) {
     for (const [, range] of dshPeers) {
       assert.equal(semver.satisfies(version, range as string, { includePrerelease: true }), false, version);
     }
@@ -40,7 +40,7 @@ test('declares the DSH engines gate that excludes route-auth-incapable hosts', (
   for (const version of versions) {
     assert.ok(semver.satisfies(version, range as string, { includePrerelease: true }), `engines.dsh rejected ${version}`);
   }
-  for (const version of ['0.1.7-rc.1', '0.2.2-rc.5', '0.2.3-alpha.2', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
+  for (const version of ['0.1.7-rc.1', '0.2.2-rc.5', '0.2.3-alpha.2', '0.5.0-rc.1', '0.5.0', '1.0.0']) {
     assert.equal(semver.satisfies(version, range as string, { includePrerelease: true }), false, version);
   }
 });
