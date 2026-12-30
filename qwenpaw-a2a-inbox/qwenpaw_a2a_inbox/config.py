@@ -264,6 +264,12 @@ class A2aInboxConfig:
     idle_log_ms: int = 15 * 60 * 1000
     #: 提醒挂起超过多少个看门狗窗口就喊一次 STALLED（只喊一次，送达后清零）。
     stall_after_windows: int = 10
+    #: 事件提醒的每盒最小间隔（issue #28 限流轴）：窗口内合并置 dirty，
+    #: tick 到点 trailing flush 补发一条；只延后、不丢弃、不封顶。
+    event_nudge_interval_ms: int = 60_000
+    #: 同批事件提醒观测计数：超限告警一行并把间隔降频 5 倍（绝不封顶，
+    #: 封顶就是新事实永久静默——#28 的教训）。
+    max_batch_events: int = 10
     #: pending 多久没人取 → 挂起 expired（可逆）。见 inbox.sweep_retention。
     park_after_ms: int = 24 * 60 * 60 * 1000
     #: 挂起多久之后删除（不可逆，计 purged）。
@@ -313,6 +319,8 @@ class A2aInboxConfig:
             "maxBoxPending": self.max_box_pending,
             "idleLogMs": self.idle_log_ms,
             "stallAfterWindows": self.stall_after_windows,
+            "eventNudgeIntervalMs": self.event_nudge_interval_ms,
+            "maxBatchEvents": self.max_batch_events,
             "parkAfterMs": self.park_after_ms,
             "purgeAfterMs": self.purge_after_ms,
             "trimAfterMs": self.trim_after_ms,
@@ -419,6 +427,12 @@ def load_config(
     config.stall_after_windows = int(
         settings.get("stallAfterWindows", config.stall_after_windows)
     )
+    config.event_nudge_interval_ms = int(
+        settings.get("eventNudgeIntervalMs", config.event_nudge_interval_ms)
+    )
+    config.max_batch_events = int(
+        settings.get("maxBatchEvents", config.max_batch_events)
+    )
     config.inbound_active_ms = int(
         settings.get("inboundActiveMs", config.inbound_active_ms)
     )
@@ -431,6 +445,8 @@ def load_config(
     # 但覆盖必须**显形**：下面把生效来源记进 env_overrides，装配时喊一行。
     for env_key, attr in (
         ("A2A_WATCHDOG_MS", "watchdog_ms"),
+        ("A2A_EVENT_INTERVAL_MS", "event_nudge_interval_ms"),
+        ("A2A_MAX_EVENTS", "max_batch_events"),
         ("A2A_IDLE_MS", "idle_log_ms"),
         ("A2A_PARK_MS", "park_after_ms"),
         ("A2A_PURGE_MS", "purge_after_ms"),

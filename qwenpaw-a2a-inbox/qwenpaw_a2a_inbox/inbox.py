@@ -18,8 +18,11 @@
 * 必回消息只有 ``a2a_reply`` 能让它到 ``done``；不必回消息取走即完结。
 * ``attempts``（取走/轮末回退次数）与 ``replyFails``（回复投递失败次数）
   是**两条独立计数**，不可混用。
-* 提醒的「消费」= **投递进一轮**，不是被 fetch；兜底唤醒同批最多
-  ``max_batch_wakes`` 次，且只在 ``pending`` 归零时重置。
+* 提醒的「消费」= **投递进一轮**，不是被 fetch；**主动升级**（轮末/看门狗）
+  同批最多 ``max_batch_wakes`` 次，批次结束（无 pending 且无 consuming）才
+  清账。delivered 只覆盖**渲染时刻的 seq 水位**，水位后到达的新入站属新
+  事实：即时补提醒（受每盒 ``event_nudge_interval_ms`` 间隔合并 + 批级
+  观测降频，**不封顶**），且不消耗主动升级预算（issue #28，DSH #29 同构）。
 * 回复的出站 id 一条入站绑定一个、**重试复用**（§2.2）。
 * 去重表持久化、TTL 24h；**消息表三档保留期**：pending 超 park_after_ms 挂起为
   ``expired``（可逆）；挂起超 purge_after_ms 删除（不可逆，计 purged）；
@@ -30,13 +33,15 @@
 
 QwenPaw 适配说明
 ----------------
-QwenPaw 没有「向运行中的会话注入上下文」的原语（DSH 有 ``inject``，
-pi 有 ``sendMessage(triggerTurn:false)``），因此本实现**没有 ``inject``**：
+宿主 2.3.1 起提供轮内注入原语（steer，等价于 DSH 的 ``inject`` /
+pi 的 ``sendMessage(triggerTurn:false)``）：
 
-* 目标会话正在推理时，提醒**不唤醒也不注入**，只标记为 ``queued``，
-  轮末结算时再作为下一轮首行交付；回执 ``mode`` 如实报 ``queued``。
-* 绝不谎报 ``delivered``：投递原语先返回 ``queued``，真正送达才
-  ``mark_nudge_delivered``（PROTOCOL-v3-inbox.md §5「送达诚实性」）。
+* 目标会话空闲 → wake 起新轮；正在推理 → **steer 注入当前轮**，
+  下一 reasoning 边界可见，不打断在跑的工具；
+* 拒收（blocking_interaction 等）或旧宿主降级排队，轮末结算/看门狗补发；
+* 绝不谎报 ``delivered``：steer 只到 ``queued``（applied 回执才
+  ``mark_steer_delivered``）；wake 的 ``queued`` 同理
+  （PROTOCOL-v3-inbox.md §5「送达诚实性」）。
 """
 
 from __future__ import annotations
@@ -87,6 +92,10 @@ DeliveryMode = Literal["nudge-wake", "nudge", "queued", "duplicate"]
 
 #: 提醒自身的状态。
 ReminderState = Literal["none", "queued", "delivered"]
+#: 提醒的记账归属（issue #28，DSH 7d90d1a 同构）：``event`` = 新到达的
+#: 事件提醒（新事实，**不消耗**重试预算）；``proactive`` = 轮末/看门狗的
+#: 重试升级（消耗 ``max_batch_wakes`` 预算）。
+ReminderKind = Literal["event", "proactive"]
 
 #: 投递原语的返回值。
 DeliveryOutcome = Literal["delivered", "queued", "failed"]
@@ -226,16 +235,31 @@ class Reminder:
     #: （2026-12-01 DSH 提的第四条疑点：旧代码每次尝试都刷新 queued_at，于是
     #: 挂了 20 分钟也永远显示 60 秒，"长期送不达"这件事根本不可观测。）
     queued_at: str | None = None
-    #: 最后一次**尝试**投递的时刻——看门狗的退避基准用它，不用 queued_at。
+    #: 最后一次**尝试**投递的时刻——看门狗退避与限流窗口都以它为准，
+    #: 不用 queued_at。
     last_attempt_at: str | None = None
-    #: 本批积压已用的唤醒次数（上限 ``max_batch_wakes``）。
+    #: 本批**主动升级**已真实送达的唤醒次数（上限 ``max_batch_wakes``）。
+    #: 事件提醒不记在这里——它数的是"重试了几次"，不是"新事实报了几次"。
     batch_wakes: int = 0
     #: 长期送不达是否已告警（防刷屏；送达后清零）。
     stall_reported: bool = False
+    #: **覆盖水位**（issue #28）：本提醒渲染时盒内 pending 的最大 ``seq``。
+    #: 水位之后到达的消息不被旧提醒代表——delivered 只说"上一批已告知"，
+    #: 不说"之后的都被看见"。用单调 seq 而不是 count/时间戳：count 会在
+    #: "消费一条+新来一条"时巧合相等，两条到达可以落在同一毫秒。
+    covered_seq: int | None = None
+    #: 记账归属：in-flight（queued）提醒送达时按此决定是否消耗重试预算。
+    kind: ReminderKind | None = None
+    #: 本批**事件提醒**的条数（观测用；超 ``max_batch_events`` 告警并降频，
+    #: 只降频不封顶——封顶就是 #28 静默换壳）。随批复位。
+    events: int = 0
+    #: 限流窗口内被合并的到达：tick 的 trailing flush 到点必须补发一条，
+    #: **水位外消息绝不静默丢提醒**。发送/复位时清零。
+    dirty: bool = False
 
     def to_json(self) -> dict[str, Any]:
         """序列化为可持久化的字典。"""
-        return {
+        payload: dict[str, Any] = {
             "state": self.state,
             "count": self.count,
             "queuedAt": self.queued_at,
@@ -243,11 +267,22 @@ class Reminder:
             "batchWakes": self.batch_wakes,
             "stallReported": self.stall_reported,
         }
+        # 省略式：未携带新字段的旧账本落盘形状不变（from_json 有默认值）。
+        if self.covered_seq is not None:
+            payload["coveredSeq"] = self.covered_seq
+        if self.kind is not None:
+            payload["kind"] = self.kind
+        if self.events:
+            payload["events"] = self.events
+        if self.dirty:
+            payload["dirty"] = True
+        return payload
 
     @classmethod
     def from_json(cls, raw: dict[str, Any] | None) -> "Reminder":
         """从持久化字典还原。"""
         raw = raw or {}
+        kind = raw.get("kind")
         return cls(
             state=raw.get("state", "none"),
             count=int(raw.get("count", 0)),
@@ -255,6 +290,12 @@ class Reminder:
             last_attempt_at=raw.get("lastAttemptAt"),
             batch_wakes=int(raw.get("batchWakes", 0)),
             stall_reported=bool(raw.get("stallReported", False)),
+            covered_seq=(
+                int(raw["coveredSeq"]) if raw.get("coveredSeq") is not None else None
+            ),
+            kind=kind if kind in ("event", "proactive") else None,
+            events=int(raw.get("events", 0)),
+            dirty=bool(raw.get("dirty", False)),
         )
 
 
@@ -386,7 +427,7 @@ class EndTurnResult:
 class InboxOptions:
     """调参项，全部可选，测试可以缩小计时器。"""
 
-    #: 同批积压的唤醒次数上限。
+    #: 同批积压的**主动升级**唤醒上限（轮末/看门狗；事件提醒不占）。
     max_batch_wakes: int = 3
     #: 取走未回复多少次后转挂起。
     max_attempts: int = 3
@@ -396,6 +437,12 @@ class InboxOptions:
     watchdog_ms: int = 60_000
     #: 挂起超过多少个看门狗窗口就喊一次"长期送不达"（只喊一次，送达后清零）。
     stall_after_windows: int = 10
+    #: 事件提醒的每盒最小间隔（issue #28 限流轴）：窗口内的 delivered 后
+    #: 入站合并为 dirty，tick 到点 trailing flush 一条。间隔合并**不是封顶**。
+    event_nudge_interval_ms: int = 60_000
+    #: 同批事件提醒的观测计数：达到即告警一行并把间隔降频 5 倍。
+    #: 只降频、**绝不封顶**——封顶会让新事实永久静默（#28 换壳）。
+    max_batch_events: int = 10
     #: 见过多久之后，同 id 再来按新消息处理。
     dedupe_ttl_ms: int = 24 * 60 * 60 * 1000
     #: 单盒 pending 条数上限：达到就**拒收**（-32044 BOX_FULL），消费一条释放
@@ -833,9 +880,16 @@ class Inbox:
             # "只更新 count"的死分支**——半个洞。统一置 none 后新消息立刻能唤醒。
             if self._pending(box) and box.reminder.state != "none":
                 box.reminder.state = "none"
+                # 进程一死，"已告知"断言全部失效——水位与归属同样作废：
+                # 旧水位声称"seq≤X 都被渲染进提醒"，但那一轮随进程蒸发了，
+                # 留着它 receive 会把新批误判成"已被覆盖"（#28 同款静默）。
+                # dirty 保留：**水位外的消息确实还没人告知**。
+                box.reminder.covered_seq = None
+                box.reminder.kind = None
                 invalidated += 1
             elif not self._pending(box) and (
-                    box.reminder.state != "none" or box.reminder.batch_wakes):
+                    box.reminder.state != "none" or box.reminder.batch_wakes
+                    or box.reminder.events or box.reminder.dirty):
                 # 盒子已清空但 reminder 还挂着上一批（2026-12-02 实测：tick 死于
                 # 轮末结算之前，batch_wakes=1/state=delivered 卡在盘上）⇒ 下一条
                 # 入站会被 receive 的"只更新计数"死分支吞掉唤醒。装配时清账：
@@ -1360,6 +1414,117 @@ class Inbox:
             key=lambda m: m.seq,
         )
 
+    @staticmethod
+    def _newest_seq(pending: Iterable[MailMessage]) -> int | None:
+        """这批 pending 的最大 seq（覆盖水位的取值）。"""
+        newest: int | None = None
+        for m in pending:
+            if newest is None or m.seq > newest:
+                newest = m.seq
+        return newest
+
+    def _reminder_covered(self, box: SessionBox,
+                          pending: list[MailMessage]) -> bool:
+        """delivered 提醒是否已把当前 pending 全部告知过。
+
+        以**覆盖水位**判定，不用 count/时间戳（issue #28 三家结论）：
+        count 会因"消费一条+新来一条"巧合相等；两条到达可落在同一毫秒。
+        旧账本没有水位（升级前的盘上状态）→ 退回 count 判定，仅限迁移窗口；
+        装配期对账会把旧 delivered/queued 的 covered_seq 清空，实际影响一轮。
+        """
+        through = box.reminder.covered_seq
+        if through is None:
+            return box.reminder.count >= len(pending)
+        return all(m.seq <= through for m in pending)
+
+    def _reset_batch_if_drained(self, box: SessionBox) -> bool:
+        """批次结束的**唯一谓词**：无 pending 且无 consuming 才清账。
+
+        claim / complete_reply / end_turn / 装配对账共用（协议 §9.5.1 衔接
+        补丁）。挂在这些路径上而不是只等轮末——长 turn 里轮末可能数小时
+        不触发，只等轮末就是 #28 的静默本体。
+        """
+        if self._pending(box):
+            return False
+        if any(m.state == "consuming" for m in box.messages):
+            return False
+        box.reminder = Reminder()
+        return True
+
+    def _event_interval_ms(self, box: SessionBox) -> int:
+        """本盒事件提醒的最小间隔：观测计数超限后自动降频 5 倍。"""
+        base = max(self.options.event_nudge_interval_ms, 1_000)
+        if box.reminder.events >= self.options.max_batch_events:
+            return base * 5
+        return base
+
+    async def _send_event_nudge(
+        self,
+        box: SessionBox,
+        port: DeliveryPort,
+        moment: datetime,
+        pending: list[MailMessage],
+        *,
+        what: str = "event nudge",
+        peer: str | None = None,
+    ) -> tuple[str, str]:
+        """发一条**事件提醒**（新事实，不是重试）。
+
+        * idle → wake，running → steer 轮内注入（形态 B 通用指针，
+          accept→applied 窗口的计数必 stale，水位在渲染时刻快照即可）；
+        * **不消耗** ``max_batch_wakes`` 重试预算（DSH 7d90d1a 同构：
+          事件送达烧掉救援预算，后续真需要升级时已无预算可用——本次
+          qwenpaw 自己的事故正是"入站 wake 计批"把 3 次烧干后连轮末都
+          不再补催）；
+        * ``events`` 观测计数 +1，达到 ``max_batch_events`` 告警一行并降频；
+        * 发送即代表当前全盒 → 推进水位、清 dirty。
+
+        Returns:
+            (提醒文本或指针文本, mode)。
+        """
+        mode = decide_delivery(await port.status(box.session_id))
+        if mode == "nudge-wake":
+            text = render_nudge(pending, self.options.language)
+            outcome = await port.wake(box.session_id, text)
+            self._note_wake(box.session_id, outcome, peer=peer,
+                            now=moment, what=what)
+            state = _reminder_state(outcome)
+        else:
+            text = render_nudge_light(self.options.language)
+            steer_outcome = await port.steer(box.session_id, text)
+            # **不管 steer 结果如何都只标 queued**（沿用既有契约）：steered
+            # 只是"交给宿主在途队列"，applied 回执才算送达；被拒/旧宿主同样
+            # queued——降级排队等轮末/看门狗补发，绝不谎报。
+            state: ReminderState = "queued"
+            if steer_outcome == "steered":
+                # 回执档位按**回执时刻事实**定档：轮内注入 = nudge。
+                mode = "nudge"
+                logger.info(
+                    "[a2a] event steer | state=steered count=%d events=%d "
+                    "| session=%s 提醒已入宿主在途队列",
+                    len(pending), box.reminder.events + 1, box.session_id)
+        box.reminder = Reminder(
+            state=state,
+            count=len(pending),
+            queued_at=box.reminder.queued_at or _now_iso(moment),
+            last_attempt_at=_now_iso(moment),
+            # **事件不烧重试预算**：batch_wakes 原样继承。
+            batch_wakes=box.reminder.batch_wakes,
+            stall_reported=False,
+            covered_seq=self._newest_seq(pending),
+            kind="event",
+            events=box.reminder.events + 1,
+            dirty=False,
+        )
+        if box.reminder.events == self.options.max_batch_events:
+            logger.warning(
+                "[a2a] event nudges >= %d in one batch | session=%s "
+                "pending=%d coveredSeq=%s | 持续入站但无人消费：间隔降频 5x，"
+                "不封顶（封顶=#28 静默换壳）",
+                self.options.max_batch_events, box.session_id,
+                len(pending), box.reminder.covered_seq)
+        return text, mode
+
     # -- 入站 -----------------------------------------------------------------
 
     async def receive(
@@ -1370,8 +1535,12 @@ class Inbox:
     ) -> DeliveryAck:
         """落一条入站消息，并返回应当交付的提醒。
 
-        盒子**只决定一次**是否提醒：同一批积压里后到的消息只把计数抬高，
-        不会再排第二条提醒。
+        合并只发生在**在途窗口**：提醒还是 ``queued``（没被任何一轮看见）时，
+        后到的入站只抬高 live 计数，不重复入队。一旦提醒 ``delivered``，它
+        只代表**渲染时刻的水位**（``covered_seq``）——水位后到达的消息是新的
+        提醒事实，必须再提醒（受每盒 ``event_nudge_interval_ms`` 间隔合并，
+        窗口内挂 dirty 由 tick trailing flush 补发）。协议 §5（#28 后口径，
+        DSH #29 同构）。
 
         Args:
             inbound: 已校验的信封。
@@ -1473,63 +1642,49 @@ class Inbox:
         mode = decide_delivery(await port.status(box.session_id))
         nudge: str | None = None
 
-        if box.reminder.state == "none":
-            if mode == "nudge-wake":
-                nudge = render_nudge(pending, self.options.language)
-                outcome = await port.wake(box.session_id, nudge)
-                self._note_wake(box.session_id, outcome, peer=inbound.peer,
-                                now=moment, what="wake on inbound")
-                box.reminder = Reminder(
-                    state=_reminder_state(outcome),
-                    count=len(pending),
-                    queued_at=_now_iso(moment),
-                    # **只有真的送达才消耗预算**。queued/dropped 意味着提醒
-                # 从没进过任何一轮——把它算成"催过一次"，会让积压在预算耗尽后
-                # **永久静默**（2026-12-01 实测：3 条 pending、attempts=0、
-                # batchWakes=3、reminder=queued，躺了十几分钟没人管）。
-                batch_wakes=box.reminder.batch_wakes + (1 if outcome == "delivered" else 0),
-                )
-            else:
-                # 目标会话**轮中**（attach_or_start 撞 run = 409）。宿主
-                # 2.3.1 起 steer 原语可用：先把提醒注入**当前轮**（下一
-                # reasoning 边界落地，不打断在跑的工具，pi 同构路径）；
-                # 拒收（blocking_interaction 等）或旧宿主降级排队，等
-                # 轮末结算/看门狗补发。空闲会话能起新轮——attach_or_start
-                # 就是宿主的轮间注入入口，wake 链靠它（port.py:_start_turn）。
-                # 不管 steer 结果如何 reminder 都只标 queued——steered
-                # 只是"已交给宿主在途队列"，applied（Supervisor 轮询
-                # 回执确认）才算送达；不谎报。文本用形态 B（无计数通用
-                # 指针）：accept→applied 窗口可达 20s+，快照计数会 stale；
-                # 复核已由落盒语义保证（刚落盒，pending ≥ 1）。
-                steer_text = render_nudge_light(self.options.language)
-                steer_outcome = await port.steer(box.session_id, steer_text)
-                if steer_outcome == "steered":
-                    # 回执档位按**回执时刻事实**定档（协议 docs 澄清）：
-                    # 已交给宿主轮内注入原语 = nudge（applied 异步终态，
-                    # 回执不等待）；仅插件侧排队才是 queued。
-                    mode = "nudge"
-                    logger.info(
-                        "[a2a] steer on inbound | state=steered count=%d "
-                        "| peer=%s session=%s 提醒已入宿主在途队列",
-                        len(pending), inbound.peer, box.session_id)
-                box.reminder = Reminder(
-                    state="queued",
-                    count=len(pending),
-                    queued_at=_now_iso(moment),
-                    batch_wakes=box.reminder.batch_wakes,
-                )
-        else:
-            # 提醒已经存在（已送达或还在路上）：**不刷屏**，只更新它代表的
-            # 计数。协议 §5「后续入站只更新计数，不刷屏」+ 验收点 7
-            # 「连续 3 条入站只产生 1 条提醒（计数为 3）」。
+        if box.reminder.state == "queued":
+            # 在途提醒（queued）合并计数——协议 §5 的原意：它还没被任何一轮
+            # 看见，落地时按活盒自取，重发纯属刷屏。**水位不动**：渲染时刻
+            # 只代表当时那批；若本批已含水位外消息，置 dirty 让 flush 兜底。
             box.reminder.count = len(pending)
-            # 静默≠不可见（2026-12-03 13:07:52 实测：轮中排队零日志，读日志
-            # 的人分不出"投了"还是"漏了"）。一行带定位的跳过记录，字段与
-            # wake 行同规格。
+            if not self._reminder_covered(box, pending):
+                box.reminder.dirty = True
             logger.info(
-                "[a2a] wake skipped | reminder active | state=%s count=%d "
-                "| peer=%s session=%s",
-                box.reminder.state, len(pending), inbound.peer, box.session_id)
+                "[a2a] wake merged | reminder in-flight | state=queued "
+                "count=%d dirty=%s | peer=%s session=%s",
+                len(pending), box.reminder.dirty, inbound.peer, box.session_id)
+        elif (box.reminder.state == "delivered"
+                and self._reminder_covered(box, pending)):
+            # 罕见：回退消息的 seq 全在水位之下（agent 被告知过、只是没处理）
+            # ——不重复催，轮末结算会接管。静默≠不可见：留一行带定位的记录。
+            box.reminder.count = len(pending)
+            logger.info(
+                "[a2a] wake skipped | delivered covers box (seq<=%s) "
+                "count=%d | peer=%s session=%s",
+                box.reminder.covered_seq, len(pending), inbound.peer,
+                box.session_id)
+        elif (box.reminder.state == "delivered"
+                and (moment - (_parse_iso(box.reminder.last_attempt_at
+                                          or box.reminder.queued_at))
+                     ).total_seconds() * 1000 < self._event_interval_ms(box)):
+            # delivered 后水位外新入站**必须再提醒**（#28 本体），但受每盒
+            # 最小间隔约束：窗口内合并为 dirty，tick 到点 trailing flush。
+            # 合并只是延后，不是丢弃——绝不复活"delivered=永久静音"。
+            box.reminder.count = len(pending)
+            box.reminder.dirty = True
+            logger.info(
+                "[a2a] wake coalesced | in event interval | state=delivered "
+                "count=%d coveredSeq=%s | peer=%s session=%s 窗口到点合并补发",
+                len(pending), box.reminder.covered_seq, inbound.peer,
+                box.session_id)
+        else:
+            # none（首批）或 delivered+水位外（过间隔窗）→ 发事件提醒。
+            # 事件提醒是新事实不是重试：不消耗 max_batch_wakes（DSH 7d90d1a
+            # 同构——入站 wake 计入重试预算，正是本端 2026-12-30 事故里
+            # 把 3 次烧干、轮末 owes=False 的直接根因）。
+            nudge, mode = await self._send_event_nudge(
+                box, port, moment, pending,
+                what="event nudge on inbound", peer=inbound.peer)
 
         # 健康钩子：放在落盒完成之后（去重重放在上面就返回了，不会触发）。
         hook = self.health_hook
@@ -1551,6 +1706,29 @@ class Inbox:
             nudge=nudge,
         )
 
+    def _mark_delivered(self, session_id: str, now: datetime | None) -> bool:
+        """把在途提醒标为"已进入某一轮"，并按归属记账（跃迁幂等）。
+
+        **守卫只认 queued→delivered**（DSH fd47f7b 同修）：同步 delivered
+        回执 + 异步回调同调时，第二条会把同一次送达计两次预算；迟到/重复
+        回执还可能把**新一次** queued 误标——幂等守卫一并挡掉。
+
+        记账口径（issue #28 / DSH 7d90d1a）：只有 ``kind == "proactive"``
+        （轮末/看门狗升级）消耗重试预算；事件提醒送达**不烧救援预算**。
+        保留 ``queued_at`` 首批挂起时钟（"这批挂了多久"不因送达而清零）；
+        ``last_attempt_at`` 推进、STALLED 告警位随送达复位。
+        """
+        box = self._boxes.get(session_id)
+        if box is None or box.reminder.state != "queued":
+            return False
+        box.reminder.state = "delivered"
+        if box.reminder.kind == "proactive":
+            box.reminder.batch_wakes += 1
+        box.reminder.last_attempt_at = _now_iso(now)
+        box.reminder.stall_reported = False
+        self._save()
+        return True
+
     def mark_nudge_delivered(self, session_id: str, now: datetime | None = None) -> None:
         """标记提醒已进入某一轮（送达诚实性的另一半）。
 
@@ -1558,36 +1736,25 @@ class Inbox:
             session_id: 目标会话。
             now: 时钟覆盖。
         """
-        box = self._boxes.get(session_id)
-        if box is None or box.reminder.state == "none":
-            return
-        box.reminder.state = "delivered"
-        box.reminder.queued_at = _now_iso(now)
-        self._save()
+        self._mark_delivered(session_id, now)
 
     def mark_steer_delivered(self, session_id: str, now: datetime | None = None) -> None:
         """steer 回执 applied：提醒已注入 agent context（steer 侧的送达确认）。
 
-        与 :meth:`mark_nudge_delivered` 的差别：
-        * 语义更进一层——applied = 消息已出现在 agent 的 context 里，
-          不只是"进入了某一轮"；
-        * **消耗同批预算**（``batch_wakes`` +1，与 wake delivered 同权重）
-          —— pi 经验：预算只计真送达，否则同一批积压要么无限催、要么
-          被"催过"的假象永久静默；
-        * 解除 STALLED 告警（送达了，之前喊过的 STALLED 不该一直挂着）。
+        与 :meth:`mark_nudge_delivered` 语义同轨（issue #28 后统一走
+        :meth:`_mark_delivered`）：
+        * 跃迁幂等——只认 queued→delivered，迟到/重复 applied 不再双计数；
+        * 预算按归属记账——``kind == "proactive"`` 才 ``batch_wakes`` +1，
+          **事件提醒（新事实）不烧救援预算**（旧版无差别 +1，正是本端事故
+          里入站 wake 把 3 次烧干、轮末 owes=False 的直接根因）；
+        * applied 比"进入某一轮"更进一层：消息已出现在 agent 的 context 里；
+        * 解除 STALLED 告警、推进 last_attempt_at、保留 queuedAt 首批时钟。
 
         Args:
             session_id: 目标会话。
             now: 时钟覆盖。
         """
-        box = self._boxes.get(session_id)
-        if box is None or box.reminder.state == "none":
-            return
-        box.reminder.state = "delivered"
-        box.reminder.last_attempt_at = _now_iso(now)
-        box.reminder.stall_reported = False
-        box.reminder.batch_wakes += 1
-        self._save()
+        self._mark_delivered(session_id, now)
 
     # -- 轮末结算 -------------------------------------------------------------
 
@@ -1642,12 +1809,14 @@ class Inbox:
 
         pending = self._pending(box)
         if not pending:
-            box.reminder = Reminder()
+            # consuming 已全部回盒/挂起，此时空 pending 即批次结束（统一谓词）。
+            self._reset_batch_if_drained(box)
             self._save()
             return EndTurnResult(returned=returned, suspended=suspended, nudged=False)
 
-        # 合并批次提醒：还在路上的提醒已经代表了这批积压，只更新计数。
-        # 已送达的那条不阻止下一次结算 —— agent 看见了，手上仍有活。
+        # 在途（queued）提醒已代表这批积压，不重复催。delivered 的旧提醒
+        # **只覆盖它渲染时的水位**——水位外有新 pending 时照样欠一次提醒；
+        # 预算只数主动升级（max_batch_wakes），事件送达不再挤占它（#28）。
         spent = box.reminder.batch_wakes >= self.options.max_batch_wakes
         owes = box.reminder.state != "queued" and not spent
         if owes:
@@ -1669,6 +1838,13 @@ class Inbox:
                 # **永久静默**（2026-12-01 实测：3 条 pending、attempts=0、
                 # batchWakes=3、reminder=queued，躺了十几分钟没人管）。
                 batch_wakes=box.reminder.batch_wakes + (1 if outcome == "delivered" else 0),
+                covered_seq=self._newest_seq(pending),
+                kind="proactive",
+                events=box.reminder.events,
+                # 本轮渲染已覆盖**当前全部 pending**（水位=newest）→ dirty 必须
+                # 清零：留着旗子，下一 tick 的 flush 会对着已告知的同一批再补
+                # 一条回声提醒（#30 review dsh ②a）。
+                dirty=False,
             )
         self._save()
         return EndTurnResult(returned=returned, suspended=suspended, nudged=owes)
@@ -1704,7 +1880,11 @@ class Inbox:
             # 排队，这条链活了 watchdog 自然不再需要出手。
             if port.inflight_steers(box.session_id) > 0:
                 continue
-            if box.reminder.state == "delivered":
+            if box.reminder.state == "delivered" \
+                    and self._reminder_covered(box, pending):
+                # delivered 只覆盖**它渲染时的水位**：count 刷得再像也不该
+                # 当"都被告知过"。水位外有新 pending 就继续往下救——无条件
+                # 跳 delivered 正是 2026-12-30 本端事故的第三环（DSH #29 同修）。
                 continue
             # 退避看**最后一次尝试**，不是首次挂起——否则每次尝试都会把
             # "挂了多久"清零，长期送不达就永远看不见（DSH 第四条疑点）。
@@ -1712,9 +1892,12 @@ class Inbox:
             if (moment - basis).total_seconds() * 1000 < self.options.watchdog_ms:
                 continue
             # 挂太久要**喊一次**：这不是"没人说话"，是提醒一直送不进去。
+            # delivered 的不算 STALLED——它送进去了，是"被告知但没处理"，
+            # 另一类事实，别把救援通道误报成投递故障（DSH fd47f7b 同口径）。
             first = _parse_iso(box.reminder.queued_at)
             stalled_ms = (moment - first).total_seconds() * 1000
-            if (not box.reminder.stall_reported
+            if (box.reminder.state != "delivered"
+                    and not box.reminder.stall_reported
                     and stalled_ms >= self.options.watchdog_ms * self.options.stall_after_windows):
                 box.reminder.stall_reported = True
                 # 告警行必须自带定位信息（与 idle 行同规格）：只说"挂了多久"
@@ -1739,11 +1922,33 @@ class Inbox:
             if box.reminder.batch_wakes >= self.options.max_batch_wakes:
                 continue
             text = render_nudge(pending, self.options.language)
-            outcome = await port.wake(box.session_id, text)
-            self._note_wake(box.session_id, outcome, now=moment,
-                            what="wake on watchdog")
+            # **delivered+水位外**：agent 已被告知旧批，缺的只是新事实——
+            # 会话在跑就 quiet steer 进当前轮（不打断，不烧新一轮），空闲才
+            # wake。未送达的（none/queued）仍 wake 升级——那才是"状态误判
+            # /投递丢失"该救的形态（DSH fd47f7b quiet 分支同构）。
+            quiet = box.reminder.state == "delivered" and \
+                decide_delivery(await port.status(box.session_id)) != "nudge-wake"
+            if quiet:
+                # steer 路径用**形态 B**（无计数通用指针）：accept→applied
+                # 窗口实测 20s+，形态 A 的快照计数落地时必 stale（#30 review
+                # dsh ①；三端约定 steer=light、wake=snapshot）。
+                text = render_nudge_light(self.options.language)
+            outcome: DeliveryOutcome
+            if quiet:
+                steer_outcome = await port.steer(box.session_id, text)
+                # steered = 入宿主在途队列，applied 回执才 delivered；
+                # 拒收按 failed 记，下轮退避再救。
+                outcome = "queued" if steer_outcome in ("steered", "queued") else "failed"
+                state: ReminderState = "queued" if outcome == "queued" else "none"
+                self._note_wake(box.session_id, outcome, now=moment,
+                                what="steer on watchdog")
+            else:
+                outcome = await port.wake(box.session_id, text)
+                state = _reminder_state(outcome)
+                self._note_wake(box.session_id, outcome, now=moment,
+                                what="wake on watchdog")
             box.reminder = Reminder(
-                state=_reminder_state(outcome),
+                state=state,
                 count=len(pending),
                 # 同一批的再催：**不刷新首次挂起时刻**，只记录这次尝试。
                 queued_at=box.reminder.queued_at or _now_iso(moment),
@@ -1756,11 +1961,65 @@ class Inbox:
                 # **永久静默**（2026-12-01 实测：3 条 pending、attempts=0、
                 # batchWakes=3、reminder=queued，躺了十几分钟没人管）。
                 batch_wakes=box.reminder.batch_wakes + (1 if outcome == "delivered" else 0),
+                covered_seq=self._newest_seq(pending),
+                kind="proactive",
+                events=box.reminder.events,
+                # 本轮渲染已覆盖**当前全部 pending**（水位=newest）→ dirty 必须
+                # 清零：留着旗子，下一 tick 的 flush 会对着已告知的同一批再补
+                # 一条回声提醒（#30 review dsh ②a）。
+                dirty=False,
             )
             rescued.append(box.session_id)
         if rescued:
             self._save()
         return rescued
+
+    async def flush_event_nudges(
+        self,
+        port: DeliveryPort,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """限流窗口的 **trailing flush**：dirty 盒到点补发一条合并提醒。
+
+        事件提醒合并（#28 限流轴 a 案）只是**延后**，不是丢弃：窗口内到达
+        的消息置 dirty，本方法每个 tick 检查——间隔到点且不在途就按此刻
+        全盒 pending 重发一条（文本计数以投递时为准）。在途（queued）时
+        dirty 保留，等 applied 回执或看门狗接棒，水位外消息绝不会被静默吞。
+
+        Returns:
+            被补发的会话 id。
+        """
+        moment = now or datetime.now(timezone.utc)
+        flushed: list[str] = []
+        for box in self._boxes.values():
+            if not box.reminder.dirty:
+                continue
+            if box.reminder.state == "queued":
+                continue
+            pending = self._pending(box)
+            if not pending:
+                # 空盒没什么可告知的——清旗子（批次复位在 claim/reply 处做）。
+                box.reminder.dirty = False
+                continue
+            if box.reminder.state == "delivered" \
+                    and self._reminder_covered(box, pending):
+                # dirty 是旧窗口的旗子：水位已盖住现存全部 pending（比如
+                # 窗口内的到达被显式 claim 掉了）→ 无需补发，清旗即走。
+                # 不判这条就会对着已告知的批打回声（#30 review dsh ②b）。
+                box.reminder.dirty = False
+                continue
+            basis = _parse_iso(box.reminder.last_attempt_at
+                               or box.reminder.queued_at)
+            if basis is not None and (moment - basis).total_seconds() * 1000 \
+                    < self._event_interval_ms(box):
+                continue
+            await self._send_event_nudge(
+                box, port, moment, pending, what="event nudge on flush",
+                peer=self._peer_of(box.session_id))
+            flushed.append(box.session_id)
+        if flushed:
+            self._save()
+        return flushed
 
     # -- 取件 -----------------------------------------------------------------
 
@@ -1877,10 +2136,8 @@ class Inbox:
         # **取走不等于这批活干完了**：消息现在是 consuming，轮末还可能退回。
         # 旧代码在这里无条件重置 reminder，把 batch_wakes 清零 —— 于是
         # 「同批最多催 N 次」的防烧 token 保护永远攒不满，每轮都能再催一次。
-        # 只有既无 pending 也无 consuming（这批真的结束了）才清账。
-        in_flight = any(m.state == "consuming" for m in box.messages)
-        if not remaining and not in_flight:
-            box.reminder = Reminder()
+        # 统一走批次谓词：既无 pending 也无 consuming（这批真的结束了）才清账。
+        self._reset_batch_if_drained(box)
         self._save()
         return ClaimResult(messages=results, remaining_pending=len(remaining))
 
@@ -1996,9 +2253,8 @@ class Inbox:
             # complete_reply 是回复工具路径，只要有回复能力就在。只在盒子真正
             # 清空（无 pending 也无 consuming）时复位，批内防烧 token 预算不变。
             live_box = self._boxes.get(session_id)
-            if live_box is not None and not self._pending(live_box) and not any(
-                    m.state == "consuming" for m in live_box.messages):
-                live_box.reminder = Reminder()
+            if live_box is not None:
+                self._reset_batch_if_drained(live_box)
             self._save()
             return ReplyOutcome(
                 ok=True,
@@ -2017,6 +2273,11 @@ class Inbox:
             self.bump(message.peer, "susp.reply-failed-3x", session_id=session_id,
                       what=f"suspended reply-failed-3x ({message.message_id})",
                       now=now)
+        # 挂起也算"这批少了一个活"：若盒就此无 pending 无 consuming，批次
+        # 同样结束（与 DSH completeReply 失败路径同口径）。
+        fail_box = self._boxes.get(session_id)
+        if fail_box is not None:
+            self._reset_batch_if_drained(fail_box)
         self._save()
         return ReplyOutcome(
             ok=False,

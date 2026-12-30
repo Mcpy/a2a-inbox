@@ -353,8 +353,13 @@ class TestTurnEnd(InboxTestBase):
             self.inbox.claim("sess-local")
             await self.inbox.end_turn("sess-local", port, _t(self.now, 10 + round_index))
 
-        # 同批唤醒封顶 3 次（首条入站 1 次 + 轮末兜底 2 次）
-        self.assertEqual(len(port.wakes), 3)
+        # 事件 1 次（入站新事实，不占预算）+ 主动升级 3 次封顶 = 共 4 次唤醒。
+        # 与 DSH #29 同口径：max_batch_wakes 只约束轮末/看门狗重试，
+        # 事件提醒豁免（旧"1+2=3"形状里入站 wake 挤占了一次重试额度，
+        # 2026-12-30 事故证明那正是把预算烧干、轮末不再补催的根因）。
+        self.assertEqual(len(port.wakes), 4)
+        self.assertEqual(
+            self.inbox._boxes["sess-local"].reminder.batch_wakes, 3)
 
     async def test_accept_24_end_turn_and_new_inbound_interleaved(self) -> None:
         """验收点 24：轮末收口与新入站交错，提醒不丢、计数正确。"""
@@ -692,19 +697,42 @@ class TestSteerDelivery(InboxTestBase):
         self.assertEqual(len(port.wakes), 1)
 
     async def test_mark_steer_delivered_spends_budget_and_clears_stall(self) -> None:
-        """applied 确认：delivered + 预算消耗 + STALLED 解除。"""
+        """applied 确认：delivered + STALLED 解除；预算按归属记账（#28）。
+
+        事件提醒（receive 轮内注入）送达**不烧**重试预算；proactive 归属的
+        在途提醒送达才 +1——同步/异步双计数与"事件挤占救援额度"一起防住。
+        """
         port = FakePort(status="running", steer_outcome="steered")
         await self.inbox.receive(
             _inbound(message_id="st-4", peer="peer-b", body="正文"), port, self.now,
         )
         box = self.inbox._boxes["sess-local"]
+        self.assertEqual(box.reminder.kind, "event")
         box.reminder.stall_reported = True           # 模拟之前喊过 STALLED
         self.inbox.mark_steer_delivered("sess-local", _t(self.now, 30))
         self.assertEqual(box.reminder.state, "delivered")
-        self.assertEqual(box.reminder.batch_wakes, 1)
+        self.assertEqual(box.reminder.batch_wakes, 0, "事件送达不烧主动预算")
+        self.assertEqual(box.reminder.events, 1)
         self.assertFalse(box.reminder.stall_reported)
         self.assertEqual(box.reminder.last_attempt_at,
                          "2026-12-01T12:00:30+00:00")
+        # queuedAt 首批挂起时钟不因送达刷新（"这批挂了多久"必须可观测）
+        self.assertEqual(box.reminder.queued_at, "2026-12-01T12:00:00+00:00")
+
+    async def test_mark_delivered_proactive_spends_budget_once(self) -> None:
+        """proactive 在途提醒 applied：恰好 +1；重复/迟到回执幂等不再计数。"""
+        port = FakePort(status="running", steer_outcome="steered")
+        await self.inbox.receive(
+            _inbound(message_id="st-6", peer="peer-b", body="正文"), port, self.now,
+        )
+        box = self.inbox._boxes["sess-local"]
+        box.reminder.kind = "proactive"              # 模拟看门狗在途升级
+        self.inbox.mark_steer_delivered("sess-local", _t(self.now, 30))
+        self.assertEqual(box.reminder.batch_wakes, 1)
+        # 再次置 queued 前，同一条的迟到/重复回执必须被跃迁守卫拒掉
+        self.inbox.mark_steer_delivered("sess-local", _t(self.now, 31))
+        self.inbox.mark_nudge_delivered("sess-local", _t(self.now, 32))
+        self.assertEqual(box.reminder.batch_wakes, 1, "跃迁幂等：不双计数")
 
     async def test_mark_steer_delivered_ignores_unknown_session(self) -> None:
         """没有盒子/无挂账时是安全的 no-op。"""
@@ -1404,7 +1432,10 @@ class TestWakeBudgetOnlyCountsDelivered(InboxTestBase):
             _inbound(message_id="w3", peer="peer-b", body="正文", must_reply=True),
             port, self.now,
         )
-        self.assertEqual(inbox._boxes["sess-local"].reminder.batch_wakes, 1)
+        # issue #28（DSH 7d90d1a 同构）：入站送达 = 事件提醒，**不烧**主动
+        # 升级预算；防烧 token 的保护移到主动升级轴上（下面的 end_turn 循环）。
+        self.assertEqual(inbox._boxes["sess-local"].reminder.batch_wakes, 0)
+        self.assertEqual(inbox._boxes["sess-local"].reminder.events, 1)
         # 取走不回 → 轮末退回并再催；催到上限后必须停
         nudges = []
         for step in (5, 10, 15, 20):
@@ -2171,11 +2202,17 @@ class TestReminderResetOnReplyDrain(InboxTestBase):
         await inbox.receive(_inbound(message_id="m1"), port, self.now)
         box = inbox._boxes["sess-local"]
         self.assertEqual(box.reminder.state, "delivered")
-        self.assertEqual(box.reminder.batch_wakes, 1)
+        # issue #28（DSH 7d90d1a 同构）：入站送达属**事件提醒**，新事实不是
+        # 重试——不烧 max_batch_wakes；防环路由轮末/看门狗的主动升级单独计数。
+        self.assertEqual(box.reminder.batch_wakes, 0)
+        self.assertEqual(box.reminder.events, 1)
+        self.assertEqual(box.reminder.covered_seq, 1)
         inbox.claim("sess-local")
         inbox.complete_reply("sess-local", "m1", delivered=True)
         self.assertEqual(box.reminder.state, "none")
         self.assertEqual(box.reminder.batch_wakes, 0)
+        self.assertIsNone(box.reminder.covered_seq, "清批同时清水位")
+        self.assertFalse(box.reminder.dirty)
 
     async def test_reply_keeps_reminder_while_batch_remains(self) -> None:
         inbox = Inbox(self.path, InboxOptions(language="zh"))
@@ -2227,13 +2264,262 @@ class TestHealthHookAndSkipLog(InboxTestBase):
         self.assertEqual(calls, ["sess-local", "sess-local"])
 
     async def test_wake_skipped_log_line(self):
-        """提醒在途时的后续入站：计数更新 + 显式跳过日志（静默≠不可见）。"""
+        """delivered 后间隔窗内的后续入站：合并置 dirty + 显式日志（静默≠不可见）。
+
+        issue #28 后语义：in-flight（queued）合并计数；delivered+水位外不再
+        永久静音，而是限流合并——日志必须显形"合并了、稍后 flush"。
+        """
         port = FakePort(status="idle")
         await self.inbox.receive(_inbound(message_id="s-1"), port, self.now)
         self.assertEqual(len(port.wakes), 1)  # 首条产生唤醒
         with self.assertLogs("qwenpaw.a2a_inbox.inbox", level="INFO") as logs:
             await self.inbox.receive(_inbound(message_id="s-2"), port, self.now)
-        self.assertEqual(len(port.wakes), 1)  # 跳过：不重复唤醒
+        self.assertEqual(len(port.wakes), 1)  # 间隔窗内合并：不重复唤醒
         self.assertTrue(any(
-            "wake skipped" in line and "state=" in line and "peer=peer-b" in line
+            ("wake coalesced" in line or "wake merged" in line)
+            and "state=" in line and "peer=peer-b" in line
             for line in logs.output), logs.output)
+        box = self.inbox._boxes["sess-local"]
+        self.assertTrue(box.reminder.dirty, "合并的到达必须挂旗子等 trailing flush")
+        self.assertEqual(box.reminder.count, 2, "live 计数照常刷新")
+        self.assertEqual(box.reminder.covered_seq, 1, "水位停在已渲染的那批")
+
+
+class TestDeliveredWatermarkIssue28(InboxTestBase):
+    """issue #28：长 turn 内 delivered 提醒不得吞掉后续入站（DSH #29 同构）。
+
+    覆盖三家对齐的判据：delivered 后水位外新入站补提醒；事件提醒豁免重试
+    预算；coveredSeq 水位（同毫秒不误判）；限流窗口合并 + trailing flush；
+    迟到/重复送达回执幂等；批结束统一谓词；重启水位作废。
+    """
+
+    async def test_delivered_then_new_arrival_renudges(self) -> None:
+        """核心复现：delivered 被消费后新入站必须再提醒，不再"静默落盒"。"""
+        port = FakePort(status="idle")
+        await self.inbox.receive(_inbound(message_id="w-1"), port, self.now)
+        box = self.inbox._boxes["sess-local"]
+        self.assertEqual(box.reminder.state, "delivered")
+        self.assertEqual(box.reminder.covered_seq, 1)
+        # 间隔窗外（> event_nudge_interval_ms）的新到达 → 即时补发
+        await self.inbox.receive(_inbound(message_id="w-2"), port, _t(self.now, 61))
+        self.assertEqual(len(port.wakes), 2, "delivered 不是永久静音")
+        self.assertEqual(box.reminder.covered_seq, 2, "水位随渲染推进")
+
+    async def test_coalesce_within_interval_then_flush(self) -> None:
+        """间隔窗内多条到达合并为一条 trailing flush，绝不逐条刷屏、绝不丢。"""
+        port = FakePort(status="idle")
+        await self.inbox.receive(_inbound(message_id="f-1"), port, self.now)
+        for i in range(2, 5):
+            await self.inbox.receive(
+                _inbound(message_id=f"f-{i}"), port, _t(self.now, i))
+        self.assertEqual(len(port.wakes), 1, "窗口内不逐条发")
+        box = self.inbox._boxes["sess-local"]
+        self.assertTrue(box.reminder.dirty)
+        # 到点 flush：一条合并提醒覆盖此刻全盒
+        flushed = await self.inbox.flush_event_nudges(port, _t(self.now, 61))
+        self.assertEqual(flushed, ["sess-local"])
+        self.assertEqual(len(port.wakes), 2)
+        self.assertFalse(box.reminder.dirty)
+        self.assertEqual(box.reminder.covered_seq, 4)
+        # 已无水位外消息：再 flush 是 no-op
+        self.assertEqual(await self.inbox.flush_event_nudges(port, _t(self.now, 122)), [])
+
+    async def test_watchdog_watermark_same_millisecond_not_covered(self) -> None:
+        """同毫秒到达也不误判覆盖：queued 合并不动水位，watchdog 照救。"""
+        inbox = Inbox(self.path, InboxOptions(
+            language="zh", watchdog_ms=1000, event_nudge_interval_ms=1000))
+        port = FakePort(status="running", steer_outcome="steered")
+        await inbox.receive(_inbound(message_id="q-1"), port, self.now)
+        # 同一毫秒的第二条：在途 queued → 只合并计数，水位停在 1
+        await inbox.receive(_inbound(message_id="q-2"), port, self.now)
+        box = inbox._boxes["sess-local"]
+        self.assertEqual(box.reminder.covered_seq, 1)
+        self.assertEqual(box.reminder.count, 2)
+        inbox.mark_steer_delivered("sess-local", self.now)  # applied 回执
+        self.assertEqual(box.reminder.state, "delivered")
+        port.settle_inflight()
+        rescued = await inbox.watchdog(port, _t(self.now, 60))
+        self.assertEqual(rescued, ["sess-local"], "水位外消息必须被救")
+        self.assertEqual(len(port.steers), 2, "running 会话走 quiet steer")
+
+    async def test_watchdog_skips_delivered_and_covered(self) -> None:
+        """水位覆盖全部 pending 的 delivered 提醒不重复催（防刷屏仍在）。"""
+        inbox = Inbox(self.path, InboxOptions(
+            language="zh", watchdog_ms=1000, event_nudge_interval_ms=1000))
+        port = FakePort(status="idle")
+        await inbox.receive(_inbound(message_id="c-1"), port, self.now)
+        box = inbox._boxes["sess-local"]
+        self.assertEqual(box.reminder.covered_seq, 1)
+        self.assertEqual(await inbox.watchdog(port, _t(self.now, 60)), [])
+        self.assertEqual(len(port.wakes), 1)
+
+    async def test_events_do_not_spend_proactive_budget(self) -> None:
+        """事件提醒烧不烧预算：连发 10 条后，轮末主动升级仍有满额的 3 次。
+
+        这正是 2026-12-30 本端事故的形状：旧实现入站 wake 计批，3 次预算
+        被前三条消息烧干 ⇒ 后续轮末 owes=False ⇒ 永久静默。
+        """
+        inbox = Inbox(self.path, InboxOptions(
+            language="zh", max_batch_wakes=3, max_attempts=10,
+            event_nudge_interval_ms=1000))
+        port = FakePort()
+        for i in range(10):
+            await inbox.receive(
+                _inbound(message_id=f"e-{i}"), port, _t(self.now, i * 2))
+        box = inbox._boxes["sess-local"]
+        self.assertEqual(box.reminder.events, 10)
+        self.assertEqual(box.reminder.batch_wakes, 0, "事件不占重试预算")
+        # 救援额度满额保留：agent 一直不取，轮末仍能催满 3 次
+        nudged = 0
+        for step in range(20, 60, 5):
+            inbox.claim("sess-local")
+            result = await inbox.end_turn("sess-local", port, _t(self.now, step))
+            nudged += 1 if result.nudged else 0
+        self.assertEqual(nudged, 3)
+        self.assertEqual(box.reminder.batch_wakes, 3)
+
+    async def test_observed_events_beyond_cap_slow_down_not_silence(self) -> None:
+        """观测计数超限只降频（5x 间隔），绝不封顶——静默比刷屏更糟。"""
+        inbox = Inbox(self.path, InboxOptions(
+            language="zh", event_nudge_interval_ms=1000, max_batch_events=2))
+        port = FakePort()
+        await inbox.receive(_inbound(message_id="s-1"), port, self.now)
+        await inbox.receive(_inbound(message_id="s-2"), port, _t(self.now, 2))
+        # events 已达 2 → 间隔降频到 5s：s-3 距上次尝试 1s，落在窗口内 → 合并
+        await inbox.receive(_inbound(message_id="s-3"), port, _t(self.now, 3))
+        box = inbox._boxes["sess-local"]
+        self.assertTrue(box.reminder.dirty)
+        self.assertEqual(len(port.wakes), 2)
+        # 距上次尝试 4s < 5s：flush 不动（dirty 保留，不丢）
+        self.assertEqual(
+            await inbox.flush_event_nudges(port, _t(self.now, 6)), [])
+        self.assertTrue(box.reminder.dirty)
+        # 到点后仍会补发（封顶只会把它永远压死）
+        self.assertEqual(
+            await inbox.flush_event_nudges(port, _t(self.now, 8)), ["sess-local"])
+        self.assertEqual(len(port.wakes), 3)
+        self.assertFalse(box.reminder.dirty)
+
+    async def test_reply_drain_with_arrival_keeps_dirty(self) -> None:
+        """回复完成时盒里还有新 pending：批次未结束，dirty/水位不清。"""
+        port = FakePort()
+        await self.inbox.receive(
+            _inbound(message_id="d-1", must_reply=True), port, self.now)
+        box = self.inbox._boxes["sess-local"]
+        self.inbox.claim("sess-local")                # d-1 → consuming
+        await self.inbox.receive(
+            _inbound(message_id="d-2", must_reply=True), port, _t(self.now, 1))
+        self.assertTrue(box.reminder.dirty)           # d-2 在水位外
+        self.inbox.complete_reply("sess-local", "d-1", delivered=True)
+        self.assertEqual(box.reminder.state, "delivered", "d-2 还在，批未结束")
+        self.assertTrue(box.reminder.dirty, "未覆盖的到达不能随回复被抹掉")
+
+    async def test_restart_drops_watermark_keeps_counters_and_dirty(
+            self) -> None:
+        """重启=状态断点：delivered 作废时水位同废，dirty 与账目保留。"""
+        port = FakePort()
+        await self.inbox.receive(_inbound(message_id="x-1"), port, self.now)
+        await self.inbox.receive(_inbound(message_id="x-2"), port, _t(self.now, 2))
+        box = self.inbox._boxes["sess-local"]
+        self.assertTrue(box.reminder.dirty)
+        self.inbox._save()
+        revived = self.reload()                      # 模拟 runtime 重启
+        revived.recover_interrupted(_t(self.now, 5))
+        rbox = revived._boxes["sess-local"]
+        self.assertEqual(rbox.reminder.state, "none")
+        self.assertIsNone(rbox.reminder.covered_seq, "旧水位随进程作废")
+        self.assertTrue(rbox.reminder.dirty, "未告知的事实要活过重启")
+        self.assertEqual(rbox.reminder.events, 1, "观测账目跨重启保留")
+        # 新入站立刻能唤醒（none 分支），flush 兜住水位外的旧账
+        await revived.receive(_inbound(message_id="x-3"), port, _t(self.now, 61))
+        self.assertEqual(len(port.wakes), 2)
+
+    async def test_watchdog_quiet_steer_uses_light_text(self) -> None:
+        """#30 review dsh ①：steer 路径必须形态 B（light 指针），wake 才带快照。
+
+        accept→applied 窗口实测 20s+，形态 A 的"2 条待处理"落地时必 stale；
+        三端约定：轮内注入无盒子事实断言，agent 自己 list 拿实时全貌。
+        """
+        from qwenpaw_a2a_inbox.inbox import render_nudge_light
+        inbox = Inbox(self.path, InboxOptions(
+            language="zh", watchdog_ms=1000, event_nudge_interval_ms=60_000))
+        port = FakePort(status="running", steer_outcome="steered")
+        await inbox.receive(
+            _inbound(message_id="t-1", must_reply=True), port, self.now)
+        box = inbox._boxes["sess-local"]
+        inbox.mark_steer_delivered("sess-local", self.now)   # applied 回执
+        port.settle_inflight()                               # 在途清零，守卫放行
+        # 间隔窗内的新到达：合并置 dirty，状态留在 delivered+旧水位
+        await inbox.receive(
+            _inbound(message_id="t-2", must_reply=True), port, _t(self.now, 0.5))
+        self.assertTrue(box.reminder.dirty)
+        self.assertEqual(box.reminder.covered_seq, 1)
+        rescued = await inbox.watchdog(port, _t(self.now, 30))
+        self.assertEqual(rescued, ["sess-local"])
+        quiet_text = port.steers[-1][1]
+        self.assertEqual(quiet_text, render_nudge_light("zh"),
+                         "quiet steer 必须用 light 文本，不得带计数/主题/peer")
+        self.assertNotIn("待处理", quiet_text)
+        self.assertEqual(box.reminder.state, "queued")
+        self.assertFalse(box.reminder.dirty, "watchdog 按全盒渲染发出，旗子同清")
+
+    async def test_proactive_nudge_clears_dirty_no_echo(self) -> None:
+        """#30 review dsh ②a：轮末主动提醒渲染全盒后清 dirty，不补回声。"""
+        inbox = Inbox(self.path, InboxOptions(
+            language="zh", max_attempts=10, event_nudge_interval_ms=60_000))
+        port = FakePort()
+        await inbox.receive(
+            _inbound(message_id="r-1", must_reply=True), port, self.now)
+        box = inbox._boxes["sess-local"]
+        await inbox.receive(
+            _inbound(message_id="r-2", must_reply=True), port, _t(self.now, 2))
+        self.assertTrue(box.reminder.dirty)             # r-2 在间隔窗内合并
+        await inbox.end_turn("sess-local", port, _t(self.now, 5))
+        self.assertFalse(box.reminder.dirty, "已按全盒渲染发出 → 旗子必须清")
+        self.assertEqual(box.reminder.covered_seq, 2)
+        before = len(port.wakes)
+        self.assertEqual(
+            await inbox.flush_event_nudges(port, _t(self.now, 60)), [],
+            "到点不得对已告知的同一批打回声")
+        self.assertEqual(len(port.wakes), before)
+
+    async def test_flush_covered_clears_dirty_without_send(self) -> None:
+        """#30 review dsh ②b：flush 时水位已盖住现存 pending → 清旗不发送。
+
+        复现形状：m1 已覆盖、m2 在间隔窗内置 dirty、随后 m2 被显式取走，
+        旧 pending=m1 全在水位下——flush 若不对水位复核，会重复提醒 m1。
+        """
+        inbox = Inbox(self.path, InboxOptions(
+            language="zh", event_nudge_interval_ms=60_000))
+        port = FakePort()
+        await inbox.receive(_inbound(message_id="v-1"), port, self.now)
+        await inbox.receive(_inbound(message_id="v-2"), port, _t(self.now, 2))
+        box = inbox._boxes["sess-local"]
+        self.assertTrue(box.reminder.dirty)
+        inbox.claim("sess-local", message_ids=["v-2"])  # 不必回消息取走即完结
+        self.assertEqual([m.seq for m in inbox._pending(box)], [1])
+        flushed = await inbox.flush_event_nudges(port, _t(self.now, 60))
+        self.assertEqual(flushed, [], "水位已覆盖现存 pending，不该补发")
+        self.assertFalse(box.reminder.dirty)
+        self.assertEqual(len(port.wakes), 1)
+
+    async def test_late_mark_after_drain_and_requeue_is_idempotent(self) -> None:
+        """复位后迟到的 delivered 回执不得复活旧账；新 queued 不被误标。"""
+        port = FakePort(status="running", steer_outcome="steered")
+        await self.inbox.receive(
+            _inbound(message_id="l-1", must_reply=True), port, self.now)
+        box = self.inbox._boxes["sess-local"]
+        self.inbox.mark_steer_delivered("sess-local", _t(self.now, 1))
+        self.inbox.claim("sess-local")
+        self.inbox.complete_reply("sess-local", "l-1", delivered=True)
+        self.assertEqual(box.reminder.state, "none")
+        # 旧提醒的迟到回执：跃迁守卫拒掉，不复位后的账本
+        self.inbox.mark_steer_delivered("sess-local", _t(self.now, 2))
+        self.assertEqual(box.reminder.state, "none")
+        # 新一轮 queued 之后，旧回执也不能抢标
+        await self.inbox.receive(
+            _inbound(message_id="l-2", must_reply=True), port, _t(self.now, 70))
+        self.assertEqual(box.reminder.state, "queued")
+        self.inbox.mark_nudge_delivered("sess-local", _t(self.now, 71))
+        self.assertEqual(box.reminder.state, "delivered")
+        self.assertEqual(box.reminder.batch_wakes, 0, "事件跃迁不烧预算")

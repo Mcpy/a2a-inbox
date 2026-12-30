@@ -712,6 +712,11 @@ class Supervisor:
         # 降级排队。放在 pump 之后：pump 刚 steer 的下一 tick 才轮询，
         # 时序天然安全。
         await self._poll_steers()
+        # #28 限流轴的 trailing flush：间隔窗口内被合并的 dirty 盒到点补发
+        # 一条合并事件提醒（在途则保留旗子交给回执/看门狗接棒，水位外消息
+        # 绝不静默丢）。放在 watchdog 之前：flush 刚 steer 的会被在途闸接住，
+        # 同 tick 不会叠两条。
+        await self._inbox.flush_event_nudges(self._port)
         await self._inbox.watchdog(self._port)
         # 静默哨兵：只在静默超阈值时补一行 idle（不是定时心跳）。纯事件流看不见
         # "链路坏了"——sidecar 不 accept、代际失效都不产生任何状态变化。

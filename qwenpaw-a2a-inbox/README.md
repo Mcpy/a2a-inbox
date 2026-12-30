@@ -9,6 +9,10 @@ QwenPaw 的 **a2a-inbox** 插件：把「会话寻址的消息盒子」协议
 > **宿主要求：QwenPaw >= 2.3.1**（`plugin.json` 的 `qwenpaw_version.min` 已声明）。
 > 0.2.2 起投递链使用宿主 steer 原语（`workspace.steer_runs`），不再支持
 > 2.3.0 及更早版本。
+> 0.2.3 落地 issue #28（三家联合根因）：delivered 只覆盖渲染时的 `covered_seq`
+> 水位；水位后新入站即时补提醒（间隔窗内合并、tick trailing flush，不封顶）；
+> 事件提醒豁免 `max_batch_wakes` 重试预算；批结束谓词（无 pending 且无
+> consuming）收口到 claim/回复完成/轮末/看门狗/装配对账全路径。
 
 ## 组成
 
@@ -253,7 +257,8 @@ agent 级配置（每个 agent 一份，键同名）：
 
 ### 从插件市场安装（推荐，普通用户走这条）
 
-已上架 AgentScope Platform 插件市场（v0.2.2）：
+已上架 AgentScope Platform 插件市场（线上 v0.2.2；v0.2.3 含 #28 修复，
+发布后本节 URL 同步更新）：
 
 > https://platform.agentscope.io/plugins/qwenpaw-a2a-inbox
 
@@ -388,7 +393,7 @@ PYTHONPATH=. python -m unittest discover -s tests
 ## 联调前置清单
 
 两端都必须支持 **`a2a-inbox/v1`（协议 v3）**：扩展 URI 一致、`a2a_reply` 判送达只认 `delivered` 回执。
-**版本号不必相同**——三份实现各自演化（DSH 0.8.0 / pi 0.6.2 / 本实现 0.2.2），可对齐的是协议不是版本。
+**版本号不必相同**——三份实现各自演化（DSH 0.10.1 / pi 0.6.2 / 本实现 0.2.3），可对齐的是协议不是版本。
 
 | 项 | 我这边的状态 |
 |---|---|

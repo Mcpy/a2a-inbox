@@ -234,6 +234,8 @@ def config_to_payload(config: A2aInboxConfig) -> dict[str, Any]:
             "maxBoxPending": config.max_box_pending,
             "idleLogMs": config.idle_log_ms,
             "stallAfterWindows": config.stall_after_windows,
+            "eventNudgeIntervalMs": config.event_nudge_interval_ms,
+            "maxBatchEvents": config.max_batch_events,
             "inboundActiveMs": config.inbound_active_ms,
             "inboundTtlMs": config.inbound_ttl_ms,
         },
@@ -347,6 +349,12 @@ def apply_payload(
         current.idle_log_ms = int(inbox.get("idleLogMs", current.idle_log_ms))
         current.stall_after_windows = int(
             inbox.get("stallAfterWindows", current.stall_after_windows)
+        )
+        current.event_nudge_interval_ms = int(
+            inbox.get("eventNudgeIntervalMs", current.event_nudge_interval_ms)
+        )
+        current.max_batch_events = int(
+            inbox.get("maxBatchEvents", current.max_batch_events)
         )
         current.inbound_active_ms = int(
             inbox.get("inboundActiveMs", current.inbound_active_ms)

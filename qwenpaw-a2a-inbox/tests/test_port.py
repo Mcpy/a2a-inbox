@@ -324,12 +324,12 @@ class SteerPathTest(unittest.IsolatedAsyncioTestCase):
         self.inbox._tmp.cleanup()
 
     def _put_box(self, session_id: str = "sess-1", state: str = "queued",
-                 batch_wakes: int = 0) -> SessionBox:
+                 batch_wakes: int = 0, kind: str | None = None) -> SessionBox:
         """在盒子里放一个带 reminder 的会话（poll/守卫测试用）。"""
         box = SessionBox(session_id=session_id)
         box.reminder = Reminder(
             state=state, count=1, queued_at="2026-12-19T00:00:00+00:00",
-            batch_wakes=batch_wakes,
+            batch_wakes=batch_wakes, kind=kind,
         )
         self.inbox._boxes[session_id] = box
         return box
@@ -397,8 +397,12 @@ class SteerPathTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(control.accepted, [])
 
     async def test_poll_applied_marks_delivered_and_spends_budget(self):
-        """回执 applied：mark_steer_delivered（delivered + 预算 +1）。"""
-        box = self._put_box(state="queued", batch_wakes=0)
+        """回执 applied：delivered 按归属记账——proactive +1，event 不烧预算。
+
+        issue #28（DSH 7d90d1a 同构）：事件提醒是"新事实"不是"重试"，
+        applied 送达不得挤占 max_batch_wakes；主动升级才计数。
+        """
+        box = self._put_box(state="queued", batch_wakes=0, kind="proactive")
         await self.port.steer("sess-1", "提醒")
         receipt = self.port.steer_inflight_snapshot()["sess-1"][0]
         store = FakeSteerStore()
@@ -413,6 +417,24 @@ class SteerPathTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(box.reminder.state, "delivered")
         self.assertEqual(box.reminder.batch_wakes, 1)
         self.assertFalse(box.reminder.stall_reported)
+
+    async def test_poll_applied_event_steer_does_not_spend_budget(self):
+        """事件提醒 applied：只标 delivered，救援预算一分不动。"""
+        box = self._put_box(state="queued", batch_wakes=0, kind="event")
+        await self.port.steer("sess-1", "提醒")
+        receipt = self.port.steer_inflight_snapshot()["sess-1"][0]
+        store = FakeSteerStore()
+        store.put("turn-1", {"client_message_id": receipt["client_message_id"],
+                             "status": "applied"})
+        self.ws.transcript_store = store
+        sup = Supervisor(self.ws, self.inbox, self.port)
+
+        await sup._poll_steers()
+
+        self.assertEqual(box.reminder.state, "delivered")
+        self.assertEqual(box.reminder.batch_wakes, 0)
+        self.assertEqual(box.reminder.queued_at, "2026-12-19T00:00:00+00:00",
+                         "首批挂起时钟不因送达刷新")
 
     async def test_poll_failed_falls_back_to_queue(self):
         """回执 failed（轮末未 apply）：清在途 + 清退避，pump 会重试。"""
