@@ -28,7 +28,7 @@ import { homedir, networkInterfaces } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { registerAgentTools, registerCurrentSessionTool, INBOX_TOOL_COUNT } from './outbound.js';
-import { Inbox, type DeliveryPort } from './inbox.js';
+import { Inbox, type DeliveryKind, type DeliveryPort } from './inbox.js';
 import { fetchAgentCard, pickInterface } from './card.js';
 import { A2AServer, type ServerOptions, createDshAgentExecutor, type AgentRegistryLike } from './server.js';
 import { attributePeer } from './identity.js';
@@ -1102,13 +1102,13 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
                 // while nobody is awake must wait, not be set aside.
                 return sessionStatus(undefined, known);
               },
-              inject: (id, text) => {
-                const verdict = deliverNudge(id, text, 'nudge');
+              inject: (id, text, kind) => {
+                const verdict = deliverNudge(id, text, 'nudge', kind);
                 scheduleSettle(id);
                 return verdict;
               },
-              wake: (id, text) => {
-                const verdict = deliverNudge(id, text, 'nudge-wake');
+              wake: (id, text, kind) => {
+                const verdict = deliverNudge(id, text, 'nudge-wake', kind);
                 scheduleSettle(id);
                 return verdict;
               },
@@ -1133,6 +1133,7 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
           sessionId: string,
           text: string,
           mode: 'nudge' | 'nudge-wake',
+          kind: DeliveryKind = 'event',
         ): 'delivered' | 'queued' | 'failed' => {
           const run = dshExec.deliver?.(sessionId, text, mode);
           if (run === undefined) return 'failed';
@@ -1143,7 +1144,7 @@ export function apply(ctx: Context, config: A2APluginConfig = {}) {
           // watchdog to escalate.
           void run
             .then((outcome) => {
-              if (outcome === 'delivered') inbox.markNudgeDelivered(sessionId);
+              if (outcome === 'delivered') inbox.markNudgeDelivered(sessionId, new Date(), kind);
             })
             .catch(() => undefined);
           return 'queued';

@@ -67,12 +67,22 @@ export interface MailMessage {
 export interface ReminderState {
   /** `none` = nothing outstanding; `queued` = handed to a port, not yet seen. */
   state: 'none' | 'queued' | 'delivered';
-  /** How many messages the outstanding nudge speaks for. */
+  /**
+   * Live pending count represented by this reminder (queue-depth reference).
+   * What the rendered nudge actually announced is tracked by
+   * {@link coveredSeq}.
+   */
   count: number;
+  /**
+   * Highest pending `seq` this reminder has announced (coverage watermark).
+   * A later arrival gets a higher seq, so it is never mistaken for covered
+   * even when `count` matches again or two arrivals share a timestamp.
+   */
+  coveredSeq?: number;
   queuedAt?: string;
-  /** Waking nudges spent on the current backlog batch (cap 3). */
+  /** Delivered *proactive* nudges spent on the current backlog batch (cap 3). */
   batchWakes: number;
-  /** Attempts made in this batch (delivered or not), so a busy host is not prodded forever. */
+  /** Proactive attempts made in this batch, so a busy host is not prodded forever. */
   batchTries?: number;
   /** Last attempt, used as the backoff base (never the first-hang clock). */
   lastAttemptAt?: string;
@@ -144,20 +154,26 @@ export type InboxErrorCode =
   | 'DUPLICATE_MESSAGE'
   | 'BOX_FULL';
 
+/**
+ * Why a nudge was sent. An `event` nudge announces a new arrival (a new fact);
+ * a `proactive` nudge is the retry/escalation budget for an existing backlog.
+ */
+export type DeliveryKind = 'event' | 'proactive';
+
 /** Where nudges go. Implementations differ per host: inject into the live turn, or
  * hand the reminder to the host's next turn. */
 export interface DeliveryPort {
   /** Current activity of a local session; `unknown` when it is not loaded. */
   status(sessionId: string): 'idle' | 'running' | 'unknown';
   /** Deliver quietly: visible in context, does not wake an idle session. */
-  inject(sessionId: string, text: string): 'delivered' | 'queued' | 'failed';
+  inject(sessionId: string, text: string, kind?: DeliveryKind): 'delivered' | 'queued' | 'failed';
   /** Deliver as a new turn: wakes an idle session. */
-  wake(sessionId: string, text: string): 'delivered' | 'queued' | 'failed';
+  wake(sessionId: string, text: string, kind?: DeliveryKind): 'delivered' | 'queued' | 'failed';
 }
 
 /** Tuning knobs, all optional so tests can shrink the timers. */
 export interface InboxOptions {
-  /** Waking-nudge cap per backlog batch. */
+  /** Proactive retry/escalation wake cap per backlog batch. */
   maxBatchWakes?: number;
   /** Claims without a reply before suspension. */
   maxAttempts?: number;
@@ -410,6 +426,7 @@ export class Inbox {
             state: stored.reminder?.state ?? 'none',
             count: stored.reminder?.count ?? 0,
             batchWakes: stored.reminder?.batchWakes ?? 0,
+            ...(stored.reminder?.coveredSeq === undefined ? {} : { coveredSeq: stored.reminder.coveredSeq }),
             ...(stored.reminder?.batchTries === undefined ? {} : { batchTries: stored.reminder.batchTries }),
             ...(stored.reminder?.lastAttemptAt === undefined ? {} : { lastAttemptAt: stored.reminder.lastAttemptAt }),
             ...(stored.reminder?.stalledReported === undefined ? {} : { stalledReported: stored.reminder.stalledReported }),
@@ -595,11 +612,49 @@ export class Inbox {
   }
 
   /**
+   * End the reminder batch once no work is left: no pending and nothing
+   * consuming. The old code only reset at turn end (and at claim when no
+   * `consuming` row existed), so a completed reply left `delivered` on the
+   * box and `receive` treated every later arrival as already announced.
+   * @param box - the session box.
+   * @returns true when the reminder batch was reset.
+   */
+  private resetBatchIfDrained(box: SessionBox): boolean {
+    if (this.pending(box).length > 0) return false;
+    if (box.messages.some((message) => message.state === 'consuming')) return false;
+    box.reminder = { state: 'none', count: 0, batchWakes: 0, stalledReported: false };
+    return true;
+  }
+
+  /** Highest sequence number among a set of pending messages. */
+  private newestPendingSeq(pending: readonly MailMessage[]): number | undefined {
+    let newest: number | undefined;
+    for (const message of pending) {
+      if (newest === undefined || message.seq > newest) newest = message.seq;
+    }
+    return newest;
+  }
+
+  /**
+   * Whether a delivered reminder already announced every pending message.
+   * The watermark is preferred over the raw count or a timestamp: `count=1`
+   * can match again after the first message was consumed and a different one
+   * arrived, and two arrivals can share the same millisecond.
+   */
+  private reminderCovered(box: SessionBox, pending: readonly MailMessage[]): boolean {
+    const through = box.reminder.coveredSeq;
+    if (through === undefined) return box.reminder.count >= pending.length;
+    return pending.every((message) => message.seq <= through);
+  }
+
+  /**
    * Record an inbound message and return the nudge the caller must deliver.
    *
-   * The box decides *whether* to nudge exactly once per backlog batch: later
-   * arrivals in the same batch only raise the count, they do not queue a second
-   * nudge.
+   * A nudge that is still in flight is coalesced: later arrivals only raise the
+   * live count, while its coverage watermark stays at what was rendered. Once
+   * a nudge was delivered, a later arrival is not covered by what the model was
+   * told and gets its own nudge; the batch budget only governs proactive
+   * escalation (turn end / watchdog).
    * @param inbound - validated inbound envelope.
    * @param port - delivery port used to announce the message.
    * @param now - clock override for tests.
@@ -675,30 +730,39 @@ export class Inbox {
     const pending = this.pending(box);
     const mode = decideDelivery(port.status(box.sessionId));
     let nudge: string | undefined;
-    if (box.reminder.state === 'none') {
+    if (box.reminder.state === 'queued') {
+      // A nudge is still in flight; only the live count changes. The rendered
+      // watermark stays put, so arrivals after the render remain uncovered.
+      box.reminder.count = pending.length;
+    } else {
+      // `delivered` only says the previous nudge reached the host. A message
+      // arriving after that is not covered by what the model was told, so it
+      // needs its own nudge. The batch budget governs proactive escalation
+      // (turn end / watchdog), never an arrival-driven reminder: capping or
+      // charging these would reintroduce the silent long turn this path exists
+      // to prevent (and could exhaust the rescue budget for a later failure).
       nudge = renderNudge(pending);
-      const outcome = mode === 'nudge-wake' ? port.wake(box.sessionId, nudge) : port.inject(box.sessionId, nudge);
+      const outcome = mode === 'nudge-wake'
+        ? port.wake(box.sessionId, nudge, 'event')
+        : port.inject(box.sessionId, nudge, 'event');
       if (outcome === 'failed') this.counters.wakeFail += 1;
       else if (outcome === 'queued') this.counters.wakeQueued += 1;
       else this.lastWakeOkAt = new Date().toISOString();
       box.reminder = {
         state: outcome === 'delivered' ? 'delivered' : outcome === 'queued' ? 'queued' : 'none',
         count: pending.length,
+        coveredSeq: this.newestPendingSeq(pending),
         // `queuedAt` answers "how long has this batch been stuck"; it is set when
         // the batch starts, not on every attempt (that was the field carrying two
         // meanings: backoff base and first-hang clock, which made a 20-minute hang
         // read as 60 seconds forever).
         queuedAt: box.reminder.count === 0 ? now.toISOString() : box.reminder.queuedAt ?? now.toISOString(),
         lastAttemptAt: now.toISOString(),
-        // The budget counts what the agent actually saw, not what we tried: a
-        // host that keeps queueing would otherwise burn the batch on attempts
-        // that never entered a turn, and the backlog would starve in silence.
-        batchWakes: outcome === 'delivered' ? box.reminder.batchWakes + 1 : box.reminder.batchWakes,
-        batchTries: (box.reminder.batchTries ?? 0) + 1,
+        // Event reminders are new facts, not retries: they preserve the
+        // proactive budget instead of spending it.
+        batchWakes: box.reminder.batchWakes,
+        ...(box.reminder.batchTries === undefined ? {} : { batchTries: box.reminder.batchTries }),
       };
-    } else if (box.reminder.state === 'queued') {
-      // A nudge is still in flight; only the count it speaks for changes.
-      box.reminder.count = pending.length;
     }
 
     this.save();
@@ -722,12 +786,21 @@ export class Inbox {
    * Note that a nudge reached the model, which clears the reminder.
    * @param sessionId - local session id.
    * @param now - clock override for tests.
+   * @param kind - which budget the delivery belongs to (default `event`).
    */
-  markNudgeDelivered(sessionId: string, now = new Date()): void {
+  markNudgeDelivered(sessionId: string, now = new Date(), kind: DeliveryKind = 'event'): void {
     const box = this.boxes.get(sessionId);
-    if (box === undefined || box.reminder.state === 'none') return;
+    if (box === undefined || box.reminder.state !== 'queued') return;
     box.reminder.state = 'delivered';
-    box.reminder.queuedAt = now.toISOString();
+    // The port may have answered `queued` synchronously (DSH's hand-off is
+    // asynchronous). Count an escalation delivery only here, when it really
+    // reached the host, so the batch cap measures what the agent actually saw.
+    // An arrival-driven delivery is a new fact and must not spend that budget.
+    if (kind === 'proactive') box.reminder.batchWakes += 1;
+    // The delivery completes the attempt; keep the batch's first-hang clock
+    // (`queuedAt`) untouched and base the watchdog backoff on the acceptance.
+    box.reminder.lastAttemptAt = now.toISOString();
+    box.reminder.stalledReported = false;
     this.save();
   }
 
@@ -764,7 +837,9 @@ export class Inbox {
 
     const pending = this.pending(box);
     if (pending.length === 0) {
-      box.reminder = { state: 'none', count: 0, batchWakes: 0, stalledReported: false };
+      // Every `consuming` row was just rolled back/suspended above, so a
+      // drained box is exactly the shared predicate's batch end.
+      this.resetBatchIfDrained(box);
       this.save();
       return { returned, suspended, nudged: false };
     }
@@ -776,13 +851,14 @@ export class Inbox {
     const owes = box.reminder.state !== 'queued' && !spent;
     if (owes) {
       const text = renderNudge(pending);
-      const outcome = port.wake(sessionId, text);
+      const outcome = port.wake(sessionId, text, 'proactive');
       if (outcome === 'failed') this.counters.wakeFail += 1;
       else if (outcome === 'queued') this.counters.wakeQueued += 1;
       else this.lastWakeOkAt = new Date().toISOString();
       box.reminder = {
         state: outcome === 'delivered' ? 'delivered' : outcome === 'queued' ? 'queued' : 'none',
         count: pending.length,
+        coveredSeq: this.newestPendingSeq(pending),
         queuedAt: box.reminder.queuedAt ?? now.toISOString(),
         lastAttemptAt: now.toISOString(),
         batchWakes: outcome === 'delivered' ? box.reminder.batchWakes + 1 : box.reminder.batchWakes,
@@ -929,7 +1005,11 @@ export class Inbox {
       // happens to run the tests -- the same pollution class that turns a
       // verification into a false failure.
       const stallMs = this.options.stallMs;
-      if (!box.reminder.stalledReported && now.getTime() - stuckSince >= stallMs) {
+      if (
+        box.reminder.state !== 'delivered' &&
+        !box.reminder.stalledReported &&
+        now.getTime() - stuckSince >= stallMs
+      ) {
         box.reminder.stalledReported = true;
         // Same field set as the idle line, for the same reason: an alarm that
         // cannot be located forces a second lookup.
@@ -943,18 +1023,29 @@ export class Inbox {
         );
         this.save();
       }
-      if (box.reminder.state === 'delivered') continue;
+      // A delivered nudge covers only the messages it announced. If a later
+      // arrival is not under its watermark (even when the count coincidentally
+      // matches again), the watchdog must not skip it.
+      if (box.reminder.state === 'delivered' && this.reminderCovered(box, pending)) continue;
       const since = box.reminder.lastAttemptAt === undefined ? (box.reminder.queuedAt === undefined ? 0 : Date.parse(box.reminder.queuedAt)) : Date.parse(box.reminder.lastAttemptAt);
       if (now.getTime() - since < this.options.watchdogMs) continue;
       if (box.reminder.batchWakes >= this.options.maxBatchWakes || this.triesSpent(box)) continue;
       const text = renderNudge(pending);
-      const outcome = port.wake(box.sessionId, text);
+      // A delivered reminder only needs the newly uncovered messages announced;
+      // while the session is running keep it quiet (inject) rather than
+      // queueing a next-turn wake. An undelivered reminder still escalates to
+      // wake, which is what rescues a misjudged-busy status.
+      const quiet = box.reminder.state === 'delivered' && decideDelivery(port.status(box.sessionId)) === 'nudge';
+      const outcome = quiet
+        ? port.inject(box.sessionId, text, 'proactive')
+        : port.wake(box.sessionId, text, 'proactive');
       if (outcome === 'failed') this.counters.wakeFail += 1;
       else if (outcome === 'queued') this.counters.wakeQueued += 1;
       else this.lastWakeOkAt = new Date().toISOString();
       box.reminder = {
         state: outcome === 'delivered' ? 'delivered' : outcome === 'queued' ? 'queued' : 'none',
         count: pending.length,
+        coveredSeq: this.newestPendingSeq(pending),
         queuedAt: box.reminder.queuedAt ?? now.toISOString(),
         lastAttemptAt: now.toISOString(),
         batchWakes: outcome === 'delivered' ? box.reminder.batchWakes + 1 : box.reminder.batchWakes,
@@ -1039,10 +1130,7 @@ export class Inbox {
     // Taking the last pending message is not the end of the batch: a `consuming`
     // row is work still in flight, and resetting the budget here would let the
     // same batch be nudged forever.
-    const working = box.messages.some((message) => message.state === 'consuming');
-    if (remaining.length === 0 && !working) {
-      box.reminder = { state: 'none', count: 0, batchWakes: 0, stalledReported: false };
-    }
+    this.resetBatchIfDrained(box);
     this.save();
     return { messages: results, remainingPending: remaining.length };
   }
@@ -1118,6 +1206,7 @@ export class Inbox {
   ): { ok: boolean; state: MessageState; replyFails: number; remainingTries: number } {
     const message = this.find(sessionId, messageId, peer);
     if (message === undefined) throw new InboxError('MESSAGE_NOT_FOUND', `No such message: ${messageId}.`);
+    const box = this.boxes.get(sessionId);
     if (delivered) {
       message.state = 'done';
       message.doneAt = now.toISOString();
@@ -1126,6 +1215,11 @@ export class Inbox {
       // disk for the whole retention window for no reason -- the same
       // "disclose/retain the minimum necessary" rule, applied to our own disk.
       message.outBody = undefined;
+      // A completed reply can be the moment the batch really drains (claim left
+      // the message `consuming`, so claim itself could not reset). Do it here:
+      // otherwise the reminder stays `delivered` and the next arrival is
+      // silently folded into a batch the model already consumed.
+      if (box !== undefined) this.resetBatchIfDrained(box);
       this.save();
       return { ok: true, state: 'done', replyFails: message.replyFails, remainingTries: 0 };
     }
@@ -1133,6 +1227,7 @@ export class Inbox {
     if (message.replyFails >= this.options.maxReplyFails) {
       this.suspendMessage(message, 'reply-failed-3x', now);
     }
+    if (box !== undefined) this.resetBatchIfDrained(box);
     this.save();
     return {
       ok: false,

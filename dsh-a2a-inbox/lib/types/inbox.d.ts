@@ -40,12 +40,22 @@ export interface MailMessage {
 export interface ReminderState {
     /** `none` = nothing outstanding; `queued` = handed to a port, not yet seen. */
     state: 'none' | 'queued' | 'delivered';
-    /** How many messages the outstanding nudge speaks for. */
+    /**
+     * Live pending count represented by this reminder (queue-depth reference).
+     * What the rendered nudge actually announced is tracked by
+     * {@link coveredSeq}.
+     */
     count: number;
+    /**
+     * Highest pending `seq` this reminder has announced (coverage watermark).
+     * A later arrival gets a higher seq, so it is never mistaken for covered
+     * even when `count` matches again or two arrivals share a timestamp.
+     */
+    coveredSeq?: number;
     queuedAt?: string;
-    /** Waking nudges spent on the current backlog batch (cap 3). */
+    /** Delivered *proactive* nudges spent on the current backlog batch (cap 3). */
     batchWakes: number;
-    /** Attempts made in this batch (delivered or not), so a busy host is not prodded forever. */
+    /** Proactive attempts made in this batch, so a busy host is not prodded forever. */
     batchTries?: number;
     /** Last attempt, used as the backoff base (never the first-hang clock). */
     lastAttemptAt?: string;
@@ -105,19 +115,24 @@ export declare class InboxError extends Error {
 }
 /** Stable failure vocabulary of the box. */
 export type InboxErrorCode = 'MESSAGE_NOT_PENDING' | 'MESSAGE_SUSPENDED' | 'MESSAGE_NOT_CONSUMING' | 'MESSAGE_ALREADY_DONE' | 'MESSAGE_NOT_FOUND' | 'INVALID_PARAMS' | 'DUPLICATE_MESSAGE' | 'BOX_FULL';
+/**
+ * Why a nudge was sent. An `event` nudge announces a new arrival (a new fact);
+ * a `proactive` nudge is the retry/escalation budget for an existing backlog.
+ */
+export type DeliveryKind = 'event' | 'proactive';
 /** Where nudges go. Implementations differ per host: inject into the live turn, or
  * hand the reminder to the host's next turn. */
 export interface DeliveryPort {
     /** Current activity of a local session; `unknown` when it is not loaded. */
     status(sessionId: string): 'idle' | 'running' | 'unknown';
     /** Deliver quietly: visible in context, does not wake an idle session. */
-    inject(sessionId: string, text: string): 'delivered' | 'queued' | 'failed';
+    inject(sessionId: string, text: string, kind?: DeliveryKind): 'delivered' | 'queued' | 'failed';
     /** Deliver as a new turn: wakes an idle session. */
-    wake(sessionId: string, text: string): 'delivered' | 'queued' | 'failed';
+    wake(sessionId: string, text: string, kind?: DeliveryKind): 'delivered' | 'queued' | 'failed';
 }
 /** Tuning knobs, all optional so tests can shrink the timers. */
 export interface InboxOptions {
-    /** Waking-nudge cap per backlog batch. */
+    /** Proactive retry/escalation wake cap per backlog batch. */
     maxBatchWakes?: number;
     /** Claims without a reply before suspension. */
     maxAttempts?: number;
@@ -303,11 +318,31 @@ export declare class Inbox {
     /** Pending messages of a box, oldest first. */
     private pending;
     /**
+     * End the reminder batch once no work is left: no pending and nothing
+     * consuming. The old code only reset at turn end (and at claim when no
+     * `consuming` row existed), so a completed reply left `delivered` on the
+     * box and `receive` treated every later arrival as already announced.
+     * @param box - the session box.
+     * @returns true when the reminder batch was reset.
+     */
+    private resetBatchIfDrained;
+    /** Highest sequence number among a set of pending messages. */
+    private newestPendingSeq;
+    /**
+     * Whether a delivered reminder already announced every pending message.
+     * The watermark is preferred over the raw count or a timestamp: `count=1`
+     * can match again after the first message was consumed and a different one
+     * arrived, and two arrivals can share the same millisecond.
+     */
+    private reminderCovered;
+    /**
      * Record an inbound message and return the nudge the caller must deliver.
      *
-     * The box decides *whether* to nudge exactly once per backlog batch: later
-     * arrivals in the same batch only raise the count, they do not queue a second
-     * nudge.
+     * A nudge that is still in flight is coalesced: later arrivals only raise the
+     * live count, while its coverage watermark stays at what was rendered. Once
+     * a nudge was delivered, a later arrival is not covered by what the model was
+     * told and gets its own nudge; the batch budget only governs proactive
+     * escalation (turn end / watchdog).
      * @param inbound - validated inbound envelope.
      * @param port - delivery port used to announce the message.
      * @param now - clock override for tests.
@@ -320,8 +355,9 @@ export declare class Inbox {
      * Note that a nudge reached the model, which clears the reminder.
      * @param sessionId - local session id.
      * @param now - clock override for tests.
+     * @param kind - which budget the delivery belongs to (default `event`).
      */
-    markNudgeDelivered(sessionId: string, now?: Date): void;
+    markNudgeDelivered(sessionId: string, now?: Date, kind?: DeliveryKind): void;
     /**
      * Turn-end settlement: every `consuming` message either returns to `pending`
      * or is suspended, then one backlog nudge is owed if work remains.

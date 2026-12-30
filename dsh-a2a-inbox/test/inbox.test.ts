@@ -16,6 +16,7 @@ import {
   InboxError,
   decideDelivery,
   renderNudge,
+  type DeliveryKind,
   type DeliveryPort,
 } from '../src/inbox.js';
 
@@ -27,6 +28,9 @@ class FakePort implements DeliveryPort {
   readonly injected: { sessionId: string; text: string }[] = [];
   /** Waking deliveries, in order. */
   readonly woken: { sessionId: string; text: string }[] = [];
+  /** Delivery kinds, in call order, for separating event and proactive nudges. */
+  readonly injectedKinds: (DeliveryKind | undefined)[] = [];
+  readonly wokenKinds: (DeliveryKind | undefined)[] = [];
   /** Verdict for the next delivery. */
   verdict: 'delivered' | 'queued' | 'failed' = 'delivered';
 
@@ -34,13 +38,15 @@ class FakePort implements DeliveryPort {
     return this.statuses.get(sessionId) ?? 'idle';
   }
 
-  inject(sessionId: string, text: string): 'delivered' | 'queued' | 'failed' {
+  inject(sessionId: string, text: string, kind?: DeliveryKind): 'delivered' | 'queued' | 'failed' {
     this.injected.push({ sessionId, text });
+    this.injectedKinds.push(kind);
     return this.verdict;
   }
 
-  wake(sessionId: string, text: string): 'delivered' | 'queued' | 'failed' {
+  wake(sessionId: string, text: string, kind?: DeliveryKind): 'delivered' | 'queued' | 'failed' {
     this.woken.push({ sessionId, text });
+    this.wokenKinds.push(kind);
     return this.verdict;
   }
 }
@@ -145,12 +151,30 @@ describe('inbox: receive', () => {
     );
   });
 
-  test('later arrivals in one batch only raise the count, they do not re-nudge', () => {
+  test('later arrivals while a nudge is in flight only raise its count', () => {
+    port.verdict = 'queued';
     box.receive(inbound({ messageId: 'm-1' }), port);
     box.receive(inbound({ messageId: 'm-2' }), port);
     box.receive(inbound({ messageId: 'm-3' }), port);
-    assert.equal(port.woken.length, 1, 'one nudge for the whole batch');
+    assert.equal(port.woken.length, 1, 'one in-flight nudge for the whole batch');
     assert.equal(box.depth(S).pending, 3);
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as { boxes: Record<string, { reminder: { count: number } }> };
+    assert.equal(raw.boxes[S]!.reminder.count, 3, 'the in-flight nudge speaks for all three');
+  });
+
+  test('a new arrival after a delivered nudge is announced again', () => {
+    port.statuses.set(S, 'running');
+    box.receive(inbound({ messageId: 'm-1' }), port);
+    assert.equal(port.injected.length, 1);
+    box.receive(inbound({ messageId: 'm-2' }), port);
+    assert.equal(port.injected.length, 2, 'delivered is not a permanent mute');
+    assert.ok(port.injected[1]!.text.includes('2 条待处理'), 'the new nudge covers the current box');
+  });
+
+  test('arrival-driven nudges are not silenced by the proactive wake budget', () => {
+    port.statuses.set(S, 'running');
+    for (let i = 0; i < 5; i++) box.receive(inbound({ messageId: `b${i}` }), port);
+    assert.equal(port.injected.length, 5, 'each new arrival is delivered, even past the batch cap');
   });
 
   test('the table survives a restart', () => {
@@ -253,11 +277,12 @@ describe('inbox: turn end', () => {
     assert.equal(box.depth(S).suspended, 0);
   });
 
-  test('the batch wake cap stops the loop at three', () => {
+  test('the proactive wake cap stops the retry loop at three', () => {
     box.receive(inbound({ mustReply: true }), port);
-    // The agent never claims: every settlement re-nudges, but only up to the cap.
+    // The arrival reminder is an event (not charged to the retry budget); every
+    // settlement then re-nudges, but only up to the three proactive retries.
     for (let round = 0; round < 8; round += 1) box.endTurn(S, port);
-    assert.equal(port.woken.length, 1 + 2, `woken ${port.woken.length} times`);
+    assert.equal(port.woken.length, 1 + 3, `woken ${port.woken.length} times`);
   });
 
   test('an empty box resets the batch budget', () => {
@@ -311,6 +336,19 @@ describe('inbox: reply', () => {
       (error: unknown) => error instanceof InboxError && error.code === 'MESSAGE_ALREADY_DONE',
     );
   });
+
+  test('a completed reply resets the batch so the next arrival is announced', () => {
+    port.verdict = 'queued';
+    box.receive(inbound({ messageId: 'm-1', mustReply: true }), port);
+    box.markNudgeDelivered(S);
+    box.claim(S);
+    box.beginReply(S, 'm-1');
+    box.completeReply(S, 'm-1', true);
+    const announced = port.woken.length + port.injected.length;
+    port.verdict = 'delivered';
+    box.receive(inbound({ messageId: 'm-2', mustReply: true }), port);
+    assert.equal(port.woken.length + port.injected.length, announced + 1, 'the next message gets a fresh reminder');
+  });
 });
 
 describe('inbox: drop', () => {
@@ -354,6 +392,48 @@ describe('inbox: watchdog', () => {
     const rescued = box.watchdog(port, new Date(t0.getTime() + 61_000));
     assert.deepEqual(rescued, [S]);
     assert.equal(port.woken.length, 1);
+  });
+
+  test('a delivered reminder does not cover an arrival outside its watermark', () => {
+    const { box, port } = fixture();
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    port.verdict = 'queued';
+    box.receive(inbound({ messageId: 'm-1' }), port, t0);
+    // The nudge was rendered for m-1; m-2 landed before the host accepted it,
+    // in the same millisecond — a seq watermark must still see it as new.
+    box.receive(inbound({ messageId: 'm-2' }), port, t0);
+    box.markNudgeDelivered(S, t0);
+    port.verdict = 'delivered';
+    const rescued = box.watchdog(port, new Date(t0.getTime() + 61_000));
+    assert.deepEqual(rescued, [S]);
+  });
+
+  test('a delivered reminder whose watermark covers the box is left alone', () => {
+    const { box, port } = fixture();
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    port.verdict = 'queued';
+    box.receive(inbound({ messageId: 'm-1' }), port, t0);
+    box.markNudgeDelivered(S, t0);
+    port.verdict = 'delivered';
+    const rescued = box.watchdog(port, new Date(t0.getTime() + 61_000));
+    assert.deepEqual(rescued, []);
+  });
+
+  test('a delivered reminder with an uncovered arrival stays quiet while the session runs', () => {
+    const { box, port } = fixture();
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    port.statuses.set(S, 'running');
+    port.verdict = 'queued';
+    box.receive(inbound({ messageId: 'm-1' }), port, t0);
+    box.receive(inbound({ messageId: 'm-2' }), port, t0);
+    box.markNudgeDelivered(S, t0);
+    const injectedBefore = port.injected.length;
+    const wokenBefore = port.woken.length;
+    port.verdict = 'delivered';
+    const rescued = box.watchdog(port, new Date(t0.getTime() + 61_000));
+    assert.deepEqual(rescued, [S]);
+    assert.equal(port.woken.length, wokenBefore, 'a running session is not turned into a new turn');
+    assert.equal(port.injected.length, injectedBefore + 1, 'it gets a quiet in-turn reminder');
   });
 });
 
@@ -738,6 +818,59 @@ describe('inbox: wake budget counts deliveries, not attempts', () => {
     port.verdict = 'delivered';
     const rescued = box.watchdog(port, new Date(Date.now() + 61_000));
     assert.equal(rescued.length, 1, 'a batch that never landed must still be rescuable');
+  });
+
+  test('an asynchronous event delivery does not consume the proactive budget', () => {
+    const { box, port, file } = fixture();
+    port.verdict = 'queued';
+    box.receive(inbound({ messageId: 'a1' }), port);
+    box.markNudgeDelivered(S);
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as {
+      boxes: Record<string, { reminder: { batchWakes: number } }>;
+    };
+    assert.equal(raw.boxes[S]!.reminder.batchWakes, 0);
+  });
+
+  test('a late proactive delivery refreshes the backoff clock once and keeps the batch start', () => {
+    const { box, port, file } = fixture();
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    port.verdict = 'queued';
+    box.receive(inbound({ messageId: 'd1' }), port, t0);
+    const deliveredAt = new Date(t0.getTime() + 50_000);
+    box.markNudgeDelivered(S, deliveredAt, 'proactive');
+    box.markNudgeDelivered(S, new Date(t0.getTime() + 60_000), 'proactive');
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as {
+      boxes: Record<string, { reminder: { batchWakes: number; queuedAt?: string; lastAttemptAt?: string } }>;
+    };
+    const reminder = raw.boxes[S]!.reminder;
+    assert.equal(reminder.batchWakes, 1, 'a late second callback must not count twice');
+    assert.equal(reminder.queuedAt, t0.toISOString(), 'the batch start clock is not moved by delivery');
+    assert.equal(reminder.lastAttemptAt, deliveredAt.toISOString(), 'the watchdog backoff resumes at acceptance');
+  });
+
+  test('event deliveries do not spend the proactive rescue budget', () => {
+    const { box, port, file } = fixture();
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    port.statuses.set(S, 'running');
+    for (let i = 0; i < 3; i++) box.receive(inbound({ messageId: `e${i}` }), port, t0);
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as {
+      boxes: Record<string, { reminder: { batchWakes: number } }>;
+    };
+    assert.equal(raw.boxes[S]!.reminder.batchWakes, 0, 'three event deliveries leave the rescue budget intact');
+    // A later arrival whose inject is refused must still be rescueable.
+    port.verdict = 'failed';
+    box.receive(inbound({ messageId: 'e3' }), port, t0);
+    port.verdict = 'delivered';
+    const rescued = box.watchdog(port, new Date(t0.getTime() + 61_000));
+    assert.deepEqual(rescued, [S]);
+  });
+
+  test('arrival and escalation nudges carry different kinds', () => {
+    const { box, port } = fixture();
+    box.receive(inbound({ messageId: 'k1' }), port);
+    assert.equal(port.wokenKinds.at(-1), 'event');
+    box.endTurn(S, port);
+    assert.equal(port.wokenKinds.at(-1), 'proactive');
   });
 
   test('a refused reminder is rescued, not quietly abandoned', () => {

@@ -579,6 +579,7 @@ var Inbox = class {
 					state: stored.reminder?.state ?? "none",
 					count: stored.reminder?.count ?? 0,
 					batchWakes: stored.reminder?.batchWakes ?? 0,
+					...stored.reminder?.coveredSeq === void 0 ? {} : { coveredSeq: stored.reminder.coveredSeq },
 					...stored.reminder?.batchTries === void 0 ? {} : { batchTries: stored.reminder.batchTries },
 					...stored.reminder?.lastAttemptAt === void 0 ? {} : { lastAttemptAt: stored.reminder.lastAttemptAt },
 					...stored.reminder?.stalledReported === void 0 ? {} : { stalledReported: stored.reminder.stalledReported },
@@ -730,11 +731,49 @@ var Inbox = class {
 		return box.messages.filter((message) => message.state === "pending").sort((a, b) => a.seq - b.seq);
 	}
 	/**
+	* End the reminder batch once no work is left: no pending and nothing
+	* consuming. The old code only reset at turn end (and at claim when no
+	* `consuming` row existed), so a completed reply left `delivered` on the
+	* box and `receive` treated every later arrival as already announced.
+	* @param box - the session box.
+	* @returns true when the reminder batch was reset.
+	*/
+	resetBatchIfDrained(box) {
+		if (this.pending(box).length > 0) return false;
+		if (box.messages.some((message) => message.state === "consuming")) return false;
+		box.reminder = {
+			state: "none",
+			count: 0,
+			batchWakes: 0,
+			stalledReported: false
+		};
+		return true;
+	}
+	/** Highest sequence number among a set of pending messages. */
+	newestPendingSeq(pending) {
+		let newest;
+		for (const message of pending) if (newest === void 0 || message.seq > newest) newest = message.seq;
+		return newest;
+	}
+	/**
+	* Whether a delivered reminder already announced every pending message.
+	* The watermark is preferred over the raw count or a timestamp: `count=1`
+	* can match again after the first message was consumed and a different one
+	* arrived, and two arrivals can share the same millisecond.
+	*/
+	reminderCovered(box, pending) {
+		const through = box.reminder.coveredSeq;
+		if (through === void 0) return box.reminder.count >= pending.length;
+		return pending.every((message) => message.seq <= through);
+	}
+	/**
 	* Record an inbound message and return the nudge the caller must deliver.
 	*
-	* The box decides *whether* to nudge exactly once per backlog batch: later
-	* arrivals in the same batch only raise the count, they do not queue a second
-	* nudge.
+	* A nudge that is still in flight is coalesced: later arrivals only raise the
+	* live count, while its coverage watermark stays at what was rendered. Once
+	* a nudge was delivered, a later arrival is not covered by what the model was
+	* told and gets its own nudge; the batch budget only governs proactive
+	* escalation (turn end / watchdog).
 	* @param inbound - validated inbound envelope.
 	* @param port - delivery port used to announce the message.
 	* @param now - clock override for tests.
@@ -793,21 +832,23 @@ var Inbox = class {
 		const pending = this.pending(box);
 		const mode = decideDelivery(port.status(box.sessionId));
 		let nudge;
-		if (box.reminder.state === "none") {
+		if (box.reminder.state === "queued") box.reminder.count = pending.length;
+		else {
 			nudge = renderNudge(pending);
-			const outcome = mode === "nudge-wake" ? port.wake(box.sessionId, nudge) : port.inject(box.sessionId, nudge);
+			const outcome = mode === "nudge-wake" ? port.wake(box.sessionId, nudge, "event") : port.inject(box.sessionId, nudge, "event");
 			if (outcome === "failed") this.counters.wakeFail += 1;
 			else if (outcome === "queued") this.counters.wakeQueued += 1;
 			else this.lastWakeOkAt = (/* @__PURE__ */ new Date()).toISOString();
 			box.reminder = {
 				state: outcome === "delivered" ? "delivered" : outcome === "queued" ? "queued" : "none",
 				count: pending.length,
+				coveredSeq: this.newestPendingSeq(pending),
 				queuedAt: box.reminder.count === 0 ? now.toISOString() : box.reminder.queuedAt ?? now.toISOString(),
 				lastAttemptAt: now.toISOString(),
-				batchWakes: outcome === "delivered" ? box.reminder.batchWakes + 1 : box.reminder.batchWakes,
-				batchTries: (box.reminder.batchTries ?? 0) + 1
+				batchWakes: box.reminder.batchWakes,
+				...box.reminder.batchTries === void 0 ? {} : { batchTries: box.reminder.batchTries }
 			};
-		} else if (box.reminder.state === "queued") box.reminder.count = pending.length;
+		}
 		this.save();
 		this.note(`${message.messageId} landed (${mode}, queue ${pending.length})`, {
 			peer: message.peer,
@@ -828,12 +869,15 @@ var Inbox = class {
 	* Note that a nudge reached the model, which clears the reminder.
 	* @param sessionId - local session id.
 	* @param now - clock override for tests.
+	* @param kind - which budget the delivery belongs to (default `event`).
 	*/
-	markNudgeDelivered(sessionId, now = /* @__PURE__ */ new Date()) {
+	markNudgeDelivered(sessionId, now = /* @__PURE__ */ new Date(), kind = "event") {
 		const box = this.boxes.get(sessionId);
-		if (box === void 0 || box.reminder.state === "none") return;
+		if (box === void 0 || box.reminder.state !== "queued") return;
 		box.reminder.state = "delivered";
-		box.reminder.queuedAt = now.toISOString();
+		if (kind === "proactive") box.reminder.batchWakes += 1;
+		box.reminder.lastAttemptAt = now.toISOString();
+		box.reminder.stalledReported = false;
 		this.save();
 	}
 	/**
@@ -868,12 +912,7 @@ var Inbox = class {
 		}
 		const pending = this.pending(box);
 		if (pending.length === 0) {
-			box.reminder = {
-				state: "none",
-				count: 0,
-				batchWakes: 0,
-				stalledReported: false
-			};
+			this.resetBatchIfDrained(box);
 			this.save();
 			return {
 				returned,
@@ -885,13 +924,14 @@ var Inbox = class {
 		const owes = box.reminder.state !== "queued" && !spent;
 		if (owes) {
 			const text = renderNudge(pending);
-			const outcome = port.wake(sessionId, text);
+			const outcome = port.wake(sessionId, text, "proactive");
 			if (outcome === "failed") this.counters.wakeFail += 1;
 			else if (outcome === "queued") this.counters.wakeQueued += 1;
 			else this.lastWakeOkAt = (/* @__PURE__ */ new Date()).toISOString();
 			box.reminder = {
 				state: outcome === "delivered" ? "delivered" : outcome === "queued" ? "queued" : "none",
 				count: pending.length,
+				coveredSeq: this.newestPendingSeq(pending),
 				queuedAt: box.reminder.queuedAt ?? now.toISOString(),
 				lastAttemptAt: now.toISOString(),
 				batchWakes: outcome === "delivered" ? box.reminder.batchWakes + 1 : box.reminder.batchWakes,
@@ -991,7 +1031,7 @@ var Inbox = class {
 			}
 			const stuckSince = box.reminder.queuedAt === void 0 ? 0 : Date.parse(box.reminder.queuedAt);
 			const stallMs = this.options.stallMs;
-			if (!box.reminder.stalledReported && now.getTime() - stuckSince >= stallMs) {
+			if (box.reminder.state !== "delivered" && !box.reminder.stalledReported && now.getTime() - stuckSince >= stallMs) {
 				box.reminder.stalledReported = true;
 				const newest = pending[pending.length - 1];
 				this.note(`reminder STALLED ${Math.round((now.getTime() - stuckSince) / 1e3)}s pending=${pending.length} firstQueued=${box.reminder.queuedAt ?? "-"} lastAttempt=${box.reminder.lastAttemptAt ?? "-"} lastInbound=${newest?.receivedAt ?? "-"} (never delivered)`, {
@@ -1000,18 +1040,19 @@ var Inbox = class {
 				});
 				this.save();
 			}
-			if (box.reminder.state === "delivered") continue;
+			if (box.reminder.state === "delivered" && this.reminderCovered(box, pending)) continue;
 			const since = box.reminder.lastAttemptAt === void 0 ? box.reminder.queuedAt === void 0 ? 0 : Date.parse(box.reminder.queuedAt) : Date.parse(box.reminder.lastAttemptAt);
 			if (now.getTime() - since < this.options.watchdogMs) continue;
 			if (box.reminder.batchWakes >= this.options.maxBatchWakes || this.triesSpent(box)) continue;
 			const text = renderNudge(pending);
-			const outcome = port.wake(box.sessionId, text);
+			const outcome = box.reminder.state === "delivered" && decideDelivery(port.status(box.sessionId)) === "nudge" ? port.inject(box.sessionId, text, "proactive") : port.wake(box.sessionId, text, "proactive");
 			if (outcome === "failed") this.counters.wakeFail += 1;
 			else if (outcome === "queued") this.counters.wakeQueued += 1;
 			else this.lastWakeOkAt = (/* @__PURE__ */ new Date()).toISOString();
 			box.reminder = {
 				state: outcome === "delivered" ? "delivered" : outcome === "queued" ? "queued" : "none",
 				count: pending.length,
+				coveredSeq: this.newestPendingSeq(pending),
 				queuedAt: box.reminder.queuedAt ?? now.toISOString(),
 				lastAttemptAt: now.toISOString(),
 				batchWakes: outcome === "delivered" ? box.reminder.batchWakes + 1 : box.reminder.batchWakes,
@@ -1070,13 +1111,7 @@ var Inbox = class {
 			});
 		}
 		const remaining = this.pending(box);
-		const working = box.messages.some((message) => message.state === "consuming");
-		if (remaining.length === 0 && !working) box.reminder = {
-			state: "none",
-			count: 0,
-			batchWakes: 0,
-			stalledReported: false
-		};
+		this.resetBatchIfDrained(box);
 		this.save();
 		return {
 			messages: results,
@@ -1120,10 +1155,12 @@ var Inbox = class {
 	completeReply(sessionId, messageId, delivered, now = /* @__PURE__ */ new Date(), peer) {
 		const message = this.find(sessionId, messageId, peer);
 		if (message === void 0) throw new InboxError("MESSAGE_NOT_FOUND", `No such message: ${messageId}.`);
+		const box = this.boxes.get(sessionId);
 		if (delivered) {
 			message.state = "done";
 			message.doneAt = now.toISOString();
 			message.outBody = void 0;
+			if (box !== void 0) this.resetBatchIfDrained(box);
 			this.save();
 			return {
 				ok: true,
@@ -1134,6 +1171,7 @@ var Inbox = class {
 		}
 		message.replyFails += 1;
 		if (message.replyFails >= this.options.maxReplyFails) this.suspendMessage(message, "reply-failed-3x", now);
+		if (box !== void 0) this.resetBatchIfDrained(box);
 		this.save();
 		return {
 			ok: false,
@@ -4411,13 +4449,13 @@ function apply(ctx, config = {}) {
 								if (agent !== void 0) return sessionStatus(agent, known);
 								return sessionStatus(void 0, known);
 							},
-							inject: (id, text) => {
-								const verdict = deliverNudge(id, text, "nudge");
+							inject: (id, text, kind) => {
+								const verdict = deliverNudge(id, text, "nudge", kind);
 								scheduleSettle(id);
 								return verdict;
 							},
-							wake: (id, text) => {
-								const verdict = deliverNudge(id, text, "nudge-wake");
+							wake: (id, text, kind) => {
+								const verdict = deliverNudge(id, text, "nudge-wake", kind);
 								scheduleSettle(id);
 								return verdict;
 							}
@@ -4431,11 +4469,11 @@ function apply(ctx, config = {}) {
 								inbox.endTurn(sessionId, inboxPort);
 							}).catch(() => settling.delete(sessionId));
 						};
-						const deliverNudge = (sessionId, text, mode) => {
+						const deliverNudge = (sessionId, text, mode, kind = "event") => {
 							const run = dshExec.deliver?.(sessionId, text, mode);
 							if (run === void 0) return "failed";
 							run.then((outcome) => {
-								if (outcome === "delivered") inbox.markNudgeDelivered(sessionId);
+								if (outcome === "delivered") inbox.markNudgeDelivered(sessionId, /* @__PURE__ */ new Date(), kind);
 							}).catch(() => void 0);
 							return "queued";
 						};
