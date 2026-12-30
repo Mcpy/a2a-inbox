@@ -257,13 +257,13 @@ agent 级配置（每个 agent 一份，键同名）：
 
 ### 从插件市场安装（推荐，普通用户走这条）
 
-已上架 AgentScope Platform 插件市场（线上 v0.2.2；v0.2.3 含 #28 修复，
-发布后本节 URL 同步更新）：
+已上架 AgentScope Platform 插件市场（线上 v0.2.3，含 #28 修复；旧版 v0.2.2
+仍可在市场版本列表取到）：
 
 > https://platform.agentscope.io/plugins/qwenpaw-a2a-inbox
 
 ```sh
-qwenpaw plugin install https://agentscope-platform-sg-bucket.oss-accelerate.aliyuncs.com/plugin-platform/qwenpaw-a2a-inbox/0.2.2/qwenpaw-a2a-inbox-0.2.2.zip
+qwenpaw plugin install https://agentscope-platform-sg-bucket.oss-accelerate.aliyuncs.com/plugin-platform/qwenpaw-a2a-inbox/0.2.3/qwenpaw-a2a-inbox-0.2.3.zip
 ```
 
 市场包**不含 `tests/`**（发布包惯例），但行为契约都在包内：`-32048`
